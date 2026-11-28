@@ -25,6 +25,10 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
+      - name: Check Scoop manifest
+        run: node tools/check-scoop-manifest.mjs
+      - name: Check download page script
+        run: node --check site/downloads.js
       - name: Check shell installer syntax
         run: bash -n install.sh
       - uses: oven-sh/setup-bun@v2
@@ -101,14 +105,22 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
-      - name: Check PowerShell installer syntax
+      - name: Check PowerShell installer and Scoop hook syntax
         shell: pwsh
         run: |
-          $errors = $null
-          [System.Management.Automation.Language.Parser]::ParseFile("install.ps1", [ref]$null, [ref]$errors) | Out-Null
-          if ($errors.Count -gt 0) {
-            $errors | ForEach-Object { Write-Error $_.Message }
-            exit 1
+          $manifest = Get-Content bucket/kensaku.json -Raw | ConvertFrom-Json
+          $scripts = @{
+            "install.ps1" = Get-Content install.ps1 -Raw
+            "bucket/kensaku.json post_install" = ($manifest.post_install -join "`r`n")
+            "bucket/kensaku.json post_uninstall" = ($manifest.post_uninstall -join "`r`n")
+          }
+          foreach ($name in $scripts.Keys) {
+            $errors = $null
+            [System.Management.Automation.Language.Parser]::ParseInput($scripts[$name], [ref]$null, [ref]$errors) | Out-Null
+            if ($errors.Count -gt 0) {
+              $errors | ForEach-Object { Write-Error "${name}: $($_.Message)" }
+              exit 1
+            }
           }
       - uses: oven-sh/setup-bun@v2
         with:

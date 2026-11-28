@@ -1,0 +1,82 @@
+{
+  "$schema": "https://raw.githubusercontent.com/ScoopInstaller/Scoop/master/schema.json",
+  "version": "1.0.20",
+  "description": "Fast local search for files, content, documents, and images",
+  "homepage": "https://github.com/yjid/kensaku",
+  "license": "MIT",
+  "notes": [
+    "Requires Microsoft WebView2 (preinstalled on current Windows 10/11).",
+    "Quit Kensaku from the system tray before updating or uninstalling.",
+    "Data is kept in '$persist_dir\\data'. 'scoop uninstall' preserves it; 'scoop uninstall -p' deletes it.",
+    "Start at sign-in is rebound after updates; uninstall removes only this Scoop copy's entry."
+  ],
+  "architecture": {
+    "64bit": {
+      "url": "https://github.com/yjid/kensaku/releases/download/v1.0.20/kensaku-portable-1.0.20-x64.zip",
+      "hash": "e0eec6051f9d0f36e2636d0d64d10abceaeccee0f8d81a96e20826df74ace366"
+    },
+    "arm64": {
+      "url": "https://github.com/yjid/kensaku/releases/download/v1.0.20/kensaku-portable-1.0.20-arm64.zip",
+      "hash": "6693d83b0ba0c0931c7b917d00badeeb4e28e7d87acd64345f14e57506d7c0bd"
+    }
+  },
+  "bin": "kensaku.exe",
+  "shortcuts": [
+    ["kensaku.exe", "Kensaku"]
+  ],
+  "persist": "data",
+  "post_install": [
+    "$runKey = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run'",
+    "$marker = Join-Path $persist_dir 'scoop-autostart'",
+    "$entry = (Get-ItemProperty -Path $runKey -Name Kensaku -ErrorAction SilentlyContinue).Kensaku",
+    "$exe = if ($entry) { $entry.Trim().Trim('\"') } else { $null }",
+    "$appRoot = [System.IO.Path]::GetFullPath((Split-Path $original_dir)).TrimEnd('\\') + '\\'",
+    "$owned = $false",
+    "if ($exe -and [System.IO.Path]::IsPathRooted($exe)) {",
+    "  $resolvedExe = [System.IO.Path]::GetFullPath($exe)",
+    "  $owned = $resolvedExe.StartsWith($appRoot, [StringComparison]::OrdinalIgnoreCase) -and $resolvedExe.EndsWith('\\kensaku.exe', [StringComparison]::OrdinalIgnoreCase)",
+    "}",
+    "if ($owned) {",
+    "  Set-ItemProperty -Path $runKey -Name Kensaku -Value \"`\"$dir\\kensaku.exe`\"\"",
+    "  Set-Content -Path $marker -Value '1' -NoNewline -Encoding ascii",
+    "} elseif ((Test-Path $marker) -and (-not $entry)) {",
+    "  Set-ItemProperty -Path $runKey -Name Kensaku -Value \"`\"$dir\\kensaku.exe`\"\"",
+    "} else {",
+    "  Remove-Item $marker -Force -ErrorAction SilentlyContinue",
+    "}"
+  ],
+  "post_uninstall": [
+    "$runKey = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run'",
+    "$marker = Join-Path $persist_dir 'scoop-autostart'",
+    "$entry = (Get-ItemProperty -Path $runKey -Name Kensaku -ErrorAction SilentlyContinue).Kensaku",
+    "$exe = if ($entry) { $entry.Trim().Trim('\"') } else { $null }",
+    "$appRoot = [System.IO.Path]::GetFullPath((Split-Path $dir)).TrimEnd('\\') + '\\'",
+    "$owned = $false",
+    "if ($exe -and [System.IO.Path]::IsPathRooted($exe)) {",
+    "  $resolvedExe = [System.IO.Path]::GetFullPath($exe)",
+    "  $owned = $resolvedExe.StartsWith($appRoot, [StringComparison]::OrdinalIgnoreCase) -and $resolvedExe.EndsWith('\\kensaku.exe', [StringComparison]::OrdinalIgnoreCase)",
+    "}",
+    "if ($owned) {",
+    "  Set-Content -Path $marker -Value '1' -NoNewline -Encoding ascii -ErrorAction Stop",
+    "  Remove-ItemProperty -Path $runKey -Name Kensaku -ErrorAction SilentlyContinue",
+    "} else {",
+    "  Remove-Item $marker -Force -ErrorAction SilentlyContinue",
+    "}"
+  ],
+  "checkver": {
+    "github": "https://github.com/yjid/kensaku"
+  },
+  "autoupdate": {
+    "architecture": {
+      "64bit": {
+        "url": "https://github.com/yjid/kensaku/releases/download/v$version/kensaku-portable-$version-x64.zip"
+      },
+      "arm64": {
+        "url": "https://github.com/yjid/kensaku/releases/download/v$version/kensaku-portable-$version-arm64.zip"
+      }
+    },
+    "hash": {
+      "url": "$baseurl/SHA256SUMS"
+    }
+  }
+}

@@ -97,6 +97,7 @@ signature. See [INSTALL.md](INSTALL.md) for the commands and options.
 | NSIS, per-user (`currentUser`) | In-app, passive progress only, no UAC |
 | MSI, per-machine | Manual: install the new `.msi` |
 | Portable zip | Manual: unpack the new portable zip next to the old one |
+| Scoop portable | `scoop update kensaku` after quitting from the tray; persisted data is kept |
 
 Mixing them is avoided on purpose. An NSIS update on an MSI install would create
 a second copy under `%LOCALAPPDATA%` while the MSI copy stayed under

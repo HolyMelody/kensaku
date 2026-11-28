@@ -9,6 +9,9 @@ versioning: [SemVer](https://semver.org/).
 - **A friendly download page** at <https://yjid.github.io/kensaku/>. It detects
   the visitor's OS, highlights the matching Windows, macOS, or Linux build, and
   keeps the first-launch instructions beside the download buttons.
+- **Scoop installation for Windows portable builds.** The project bucket supports
+  x64 and ARM64, verifies the release ZIP's SHA-256, and preserves Kensaku's
+  settings and index across `scoop update`.
 
 ## [1.0.20] — 2026-11-25
 

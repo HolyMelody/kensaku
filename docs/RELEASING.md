@@ -176,6 +176,32 @@ gh release create vX.Y.Z --title "Kensaku vX.Y.Z" --notes-file /tmp/release-note
   $(find /tmp/kensaku-release -type f)
 ```
 
+### Scoop manifest
+
+[`bucket/kensaku.json`](../bucket/kensaku.json) packages the Windows portable
+ZIPs containing the signed executable. After promoting the stable release, run
+Scoop's checker against the manifest path:
+
+```powershell
+& "$(scoop prefix scoop)\bin\checkver.ps1" bucket/kensaku.json -u
+```
+
+Confirm that it updated the version, both architecture URLs, and both hashes
+from `SHA256SUMS`.
+
+Download the release checksums and validate the result before committing:
+
+```bash
+gh release download vX.Y.Z -p SHA256SUMS -D /tmp/kensaku-release
+node tools/check-scoop-manifest.mjs /tmp/kensaku-release/SHA256SUMS
+git diff bucket/kensaku.json
+```
+
+On Windows, test install, update, normal uninstall, and purge uninstall. Verify
+that the index survives an update, **Start at sign-in** points to the new version,
+and uninstall removes only this Scoop copy's entry. Commit the manifest update
+with the release follow-up.
+
 ## 4. Verify
 
 - The release page lists all bundles, the CLI binaries, and `SHA256SUMS`.

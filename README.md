@@ -99,6 +99,18 @@ powershell -ExecutionPolicy ByPass -c "irm https://github.com/yjid/kensaku/relea
 
 Both install per user, so no admin prompt. Want to read the script first? Download it, check it, then run it with `--dry-run`. Manual downloads, system-wide installs, and uninstall steps are in [docs/INSTALL.md](docs/INSTALL.md).
 
+**Scoop (Windows portable)**
+
+```powershell
+scoop bucket add kensaku https://github.com/yjid/kensaku.git
+scoop install kensaku
+```
+
+Scoop verifies the portable ZIP's SHA-256; `kensaku.exe` inside is Authenticode-signed.
+Scoop owns updates for this copy and preserves your settings and index across updates.
+Quit Kensaku from the system tray before updating or uninstalling. The package
+removes only its own Start-at-sign-in entry on uninstall.
+
 **First run:** pick the folders to index, choose your exclusions, and pick launcher or desktop mode. Search works while the first scan runs.
 
 **macOS note:** builds aren't notarized yet, so the first launch may need **System Settings → Privacy & Security → Open Anyway**.
