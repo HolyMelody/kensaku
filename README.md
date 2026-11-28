@@ -83,7 +83,9 @@ Full reference: [docs/USAGE.md](docs/USAGE.md).
 
 ## Install
 
-**Linux or macOS**
+**[Download Kensaku](https://yjid.github.io/kensaku/)** for Windows, macOS, or Linux. The download page highlights the right build for your computer and shows the first-launch instructions.
+
+**Or install from the terminal:**
 
 ```bash
 curl -fsSL https://github.com/yjid/kensaku/releases/latest/download/install.sh | sh

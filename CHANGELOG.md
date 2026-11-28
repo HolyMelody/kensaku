@@ -3,6 +3,13 @@
 All notable changes to Kensaku. Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versioning: [SemVer](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- **A friendly download page** at <https://yjid.github.io/kensaku/>. It detects
+  the visitor's OS, highlights the matching Windows, macOS, or Linux build, and
+  keeps the first-launch instructions beside the download buttons.
+
 ## [1.0.20] — 2026-11-25
 
 ### Added

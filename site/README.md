@@ -6,13 +6,17 @@ from GitHub and caches its version and asset names for six hours in the browser.
 The HTML links go to the latest release, so they work with JavaScript disabled
 and require no updates when a new version ships.
 
-## First deployment
+## Deployment
 
-1. In the upstream repository, set **Settings → Pages → Source** to **GitHub Actions**.
-2. Once the workflow is on `master`, open **Actions → Download site → Run workflow**
-   and choose `master`. Later changes under `site/` or to the Pages workflow
-   also trigger deployment on `master`.
-3. After the workflow succeeds, open <https://yjid.github.io/kensaku/> while
-   signed out. Check that both screenshots load, the installer and checksum
-   links resolve, and disabling JavaScript leaves usable links to GitHub Releases.
-4. After those checks, add the site to the project README and release notes.
+GitHub Pages is enabled with **GitHub Actions** as the source. Changes under
+`site/` or to `.github/workflows/pages.yml` deploy automatically on `master`.
+
+To redeploy manually, open **Actions → Download site → Run workflow** and choose
+`master`. After a successful deployment, open <https://yjid.github.io/kensaku/>
+while signed out and check that:
+
+- both screenshots and the other site assets load;
+- the installer and checksum links resolve;
+- disabling JavaScript leaves usable links to GitHub Releases.
+
+The root README links to the page only after these checks pass.
