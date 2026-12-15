@@ -246,10 +246,19 @@ fn run_watcher(
         if !root.exists() {
             continue;
         }
-        match watcher.watch(root, RecursiveMode::Recursive) {
+        let mut skipped = 0usize;
+        match watch_tree(&mut watcher, root, &mut skipped) {
             Ok(()) => {
                 registered += 1;
-                crate::say!("[Kensaku Watcher] Watching {}", root.display());
+                if skipped == 0 {
+                    crate::say!("[Kensaku Watcher] Watching {}", root.display());
+                } else {
+                    crate::say!(
+                        "[Kensaku Watcher] Watching {} ({} unwatchable directories skipped)",
+                        root.display(),
+                        skipped
+                    );
+                }
             }
             Err(error) => {
                 crate::say_err!(
@@ -397,6 +406,64 @@ fn run_watcher(
     {
         let _ = c_index.commit();
     }
+}
+
+/// Watches `dir` and everything below it, skipping directories that cannot be
+/// watched and counting them in `skipped`.
+///
+/// The inotify backend adds one watch per directory and returns at the first
+/// one that fails, so a single unreadable directory (a container's
+/// bind-mounted data directory, for example) used to leave every directory
+/// after it in walk order unwatched (#265). When the failure is below `dir`,
+/// `dir` itself is already watched, so watch its subdirectories one by one and
+/// drop only the ones that fail. An error for `dir` itself, or an exhausted
+/// watch limit, is returned to the caller.
+fn watch_tree(watcher: &mut impl Watcher, dir: &Path, skipped: &mut usize) -> notify::Result<()> {
+    // The backend reports failures with absolute paths, so compare like with
+    // like when `dir` comes from a relative watched folder.
+    let dir = &std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let error = match watcher.watch(dir, RecursiveMode::Recursive) {
+        Ok(()) => return Ok(()),
+        Err(error) => error,
+    };
+    let failed_below = cfg!(target_os = "linux")
+        && !matches!(error.kind, notify::ErrorKind::MaxFilesWatch)
+        && !error.paths.is_empty()
+        && error.paths.iter().all(|path| path != dir);
+    if !failed_below {
+        return Err(error);
+    }
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) => {
+            // `dir` is watched but its subdirectories cannot be listed.
+            *skipped += 1;
+            crate::say_err!(
+                "[Kensaku Watcher] Skipping directories under {}: {}",
+                dir.display(),
+                error
+            );
+            return Ok(());
+        }
+    };
+    for entry in entries.flatten() {
+        // `file_type` does not follow symlinks, matching the backend's walk.
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let child = entry.path();
+        match watch_tree(watcher, &child, skipped) {
+            Ok(()) => {}
+            Err(error) if matches!(error.kind, notify::ErrorKind::MaxFilesWatch) => {
+                return Err(error);
+            }
+            Err(error) => {
+                *skipped += 1;
+                crate::say_err!("[Kensaku Watcher] Skipping {}: {}", child.display(), error);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// True when another overflow rescan is allowed at `now`.
@@ -1341,6 +1408,159 @@ mod tests {
         );
         assert_eq!(queue.len(), 0);
         assert_eq!(metadata.read().len(), 0);
+    }
+
+    /// Touches `file` until the watcher reports it, so the assertion does not
+    /// depend on how quickly a watch for a new directory is installed.
+    #[cfg(target_os = "linux")]
+    fn reports_write(rx: &std::sync::mpsc::Receiver<notify::Result<Event>>, file: &Path) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            std::fs::write(file, "x").unwrap();
+            while let Ok(result) = rx.recv_timeout(Duration::from_millis(100)) {
+                if result.is_ok_and(|event| event.paths.iter().any(|path| path == file)) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unreadable_directory_does_not_stop_later_directories_being_watched() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = temp_dir("unreadable");
+        let before = root.join("a").join("nested");
+        let locked = root.join("m");
+        let after = root.join("z").join("nested");
+        for dir in [&before, &locked, &after] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read_dir(&locked).is_ok() {
+            // Root ignores the mode bits, so there is nothing to skip.
+            std::fs::remove_dir_all(&root).unwrap();
+            return;
+        }
+
+        let (tx, rx) = channel::<notify::Result<Event>>();
+        let mut watcher = RecommendedWatcher::new(tx, Config::default()).unwrap();
+        let mut skipped = 0;
+        watch_tree(&mut watcher, &root, &mut skipped).expect("the root itself is watchable");
+        assert!(skipped <= 1, "only the unreadable directory may be skipped");
+
+        // Whatever order the walk visits them in, both readable siblings and
+        // their subdirectories are watched.
+        assert!(reports_write(&rx, &before.join("note.txt")));
+        assert!(reports_write(&rx, &after.join("note.txt")));
+        // Directories created later are still picked up.
+        let created = root.join("z").join("later");
+        std::fs::create_dir(&created).unwrap();
+        assert!(reports_write(&rx, &created.join("note.txt")));
+
+        drop(watcher);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Stands in for the inotify backend with a fixed visit order: a
+    /// recursive watch registers directories in name order and returns at
+    /// the first one named `locked`.
+    #[cfg(target_os = "linux")]
+    #[derive(Default)]
+    struct StopsAtLocked {
+        watched: Vec<PathBuf>,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl StopsAtLocked {
+        fn walk(&mut self, dir: &Path) -> notify::Result<()> {
+            // Like the real backend, work with absolute paths throughout.
+            let dir = &std::path::absolute(dir).map_err(notify::Error::io)?;
+            if dir.ends_with("locked") {
+                let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+                return Err(notify::Error::io(denied).add_path(dir.to_path_buf()));
+            }
+            self.watched.push(dir.to_path_buf());
+            let mut children: Vec<PathBuf> = std::fs::read_dir(dir)?
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| path.is_dir())
+                .collect();
+            children.sort();
+            children.iter().try_for_each(|child| self.walk(child))
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Watcher for StopsAtLocked {
+        fn new<F: notify::EventHandler>(_: F, _: Config) -> notify::Result<Self> {
+            Ok(Self::default())
+        }
+
+        fn watch(&mut self, path: &Path, _: RecursiveMode) -> notify::Result<()> {
+            self.walk(path)
+        }
+
+        fn unwatch(&mut self, _: &Path) -> notify::Result<()> {
+            Ok(())
+        }
+
+        fn kind() -> notify::WatcherKind {
+            notify::WatcherKind::NullWatcher
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn directories_after_an_unwatchable_one_are_registered() {
+        let root = temp_dir("fallback");
+        let early = root.join("a").join("nested");
+        let late = root.join("b").join("z").join("nested");
+        for dir in [&early, &late, &root.join("b").join("locked").join("inner")] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+
+        // The backend alone stops at `b/locked`, before `b/z` is reached.
+        let mut plain = StopsAtLocked::default();
+        assert!(plain.watch(&root, RecursiveMode::Recursive).is_err());
+        assert!(plain.watched.contains(&early));
+        assert!(!plain.watched.contains(&late));
+
+        let mut watcher = StopsAtLocked::default();
+        let mut skipped = 0;
+        watch_tree(&mut watcher, &root, &mut skipped).expect("the root itself is watchable");
+        assert_eq!(skipped, 1, "only the unwatchable directory is skipped");
+        for dir in [&early, &late] {
+            assert!(
+                watcher.watched.contains(dir),
+                "{} is not watched",
+                dir.display()
+            );
+        }
+        assert!(
+            !watcher
+                .watched
+                .iter()
+                .any(|path| path.starts_with(root.join("b").join("locked"))),
+            "nothing below the unwatchable directory is registered"
+        );
+
+        // A root that cannot be watched at all is still an error.
+        let locked_root = root.join("b").join("locked");
+        assert!(watch_tree(&mut watcher, &locked_root, &mut skipped).is_err());
+        assert_eq!(skipped, 1);
+        // The same holds when the root is given relative to the working directory.
+        let cwd = std::env::current_dir().unwrap();
+        let mut relative: PathBuf = cwd.ancestors().skip(1).map(|_| "..").collect();
+        relative.push(locked_root.strip_prefix("/").unwrap());
+        assert!(relative.is_relative() && relative.exists());
+        assert!(watch_tree(&mut watcher, &relative, &mut skipped).is_err());
+        assert_eq!(skipped, 1);
+
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

@@ -13,6 +13,14 @@ versioning: [SemVer](https://semver.org/).
   x64 and ARM64, verifies the release ZIP's SHA-256, and preserves Kensaku's
   settings and index across `scoop update`.
 
+### Fixed
+- **One unreadable folder no longer stops live updates for the folders after
+  it** (#265). On Linux the watcher stopped registering directories at the
+  first one it could not open, such as a Docker bind mount owned by another
+  user, so changes elsewhere under the same root went unnoticed until a manual
+  re-index. That directory is now skipped with a log line and the rest of the
+  tree is still watched.
+
 ## [1.0.20] — 2026-11-25
 
 ### Added
