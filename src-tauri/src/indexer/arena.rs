@@ -173,7 +173,9 @@ impl NodeArena {
         let mut cur = Some(idx);
         let mut guard = 0;
         while let Some(i) = cur {
-            if guard > self.nodes.len() + 1 {
+            // A stale parent can outlive its node (for example after a partial
+            // load), so stop rather than panic on the index.
+            if guard > self.nodes.len() + 1 || i as usize >= self.nodes.len() {
                 break;
             }
             guard += 1;

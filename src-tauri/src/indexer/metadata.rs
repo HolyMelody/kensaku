@@ -598,6 +598,26 @@ impl MetadataStore {
 
             self.path_index.remove(&self.arena, path);
 
+            // Detach the removed node's direct children before the node moves
+            // or disappears. Their path is rebuilt from the parent chain, so a
+            // child still pointing at `idx` would resolve under whichever node
+            // is swapped into this slot, or past the end when this is the last
+            // node. Keeping the full path as a root preserves their paths until
+            // the caller removes the descendants.
+            if was_dir {
+                let children: Vec<u32> = (0..self.arena.len() as u32)
+                    .filter(|&i| i != idx && self.arena.node(i).parent == idx)
+                    .collect();
+                for child in children {
+                    let full = self.arena.path(child).to_string_lossy().into_owned();
+                    let (off, len) = self.arena.names.push(&full);
+                    let node = self.arena.node_mut(child);
+                    node.parent = NO_PARENT;
+                    node.name_off = off;
+                    node.name_len = len;
+                }
+            }
+
             let last_idx = self.arena.len().saturating_sub(1) as u32;
             if idx < last_idx {
                 let last_path = self.arena.path(last_idx);
@@ -1205,6 +1225,44 @@ mod tests {
             "replacing an entry must preserve its pending flag"
         );
         assert_eq!(stored.size, 20, "the new metadata must still be applied");
+    }
+
+    #[test]
+    fn removing_a_directory_keeps_its_child_paths_valid() {
+        let mut temp = TempStore::new("remove-dir-swap");
+        let dir = temp.dir.join("docs");
+        let child = dir.join("a.md");
+        let store = temp.store();
+        store.add(entry(&dir, true));
+        // The child is the last node and points at the directory. Removing the
+        // directory used to move the child into its slot while its parent still
+        // pointed at that slot, so its path became a self-cycle.
+        store.add(entry(&child, false));
+        assert!(store.get_index(&child).is_some(), "child indexed");
+
+        store.remove(&dir);
+
+        let moved_idx = store.get_index(&child).expect("child still indexed");
+        assert_eq!(store.path(moved_idx), child);
+    }
+
+    #[test]
+    fn removing_the_last_directory_does_not_leave_a_child_path_past_the_end() {
+        let mut temp = TempStore::new("remove-last-dir");
+        let dir = temp.dir.join("archive");
+        let child = dir.join("note.txt");
+        let store = temp.store();
+        // Add the child before its directory, then re-add it so it links to the
+        // directory. The directory is the last node and has a child below it.
+        store.add(entry(&child, false));
+        store.add(entry(&dir, true));
+        store.add(entry(&child, false));
+        let child_idx = store.get_index(&child).expect("child indexed");
+
+        store.remove(&dir);
+
+        assert_eq!(store.path(child_idx), child);
+        assert_eq!(store.get_index(&child), Some(child_idx));
     }
 
     #[test]
