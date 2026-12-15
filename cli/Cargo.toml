@@ -23,7 +23,7 @@ required-features = ["quick-ui"]
 kensaku = { path = "../src-tauri" }
 serde_json = "1"
 libc = "0.2"
-eframe = { version = "0.37.0", default-features = false, features = ["glow", "x11", "wayland"], optional = true }
+eframe = { version = "0.38.0", default-features = false, features = ["glow", "x11", "wayland"], optional = true }
 interprocess = "2.4.7"
 
 # The kensaku lib needs the vendored paddleocr_rs_onnx that exposes
