@@ -170,7 +170,7 @@ function App() {
   }, [isSetupComplete]);
 
   useEffect(() => {
-    if (config && config.auto_update === false) {
+    if (config && config.auto_update !== true) {
       setUpdateAvailable(null);
       return;
     }

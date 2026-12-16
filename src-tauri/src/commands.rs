@@ -1304,6 +1304,7 @@ pub async fn complete_setup(
     config.save()?;
 
     crate::indexer::extract::set_ocr_enabled(config.ocr_enabled);
+    crate::search::fuzzy::set_name_search_threads(config.name_search_threads.clamp(1, 8));
     crate::indexer::extract::image::set_ocr_max_image_bytes(config.ocr_max_image_bytes);
     crate::indexer::extract::set_ocr_languages(config.ocr_languages.clone());
     crate::indexer::extract::set_content_caps(

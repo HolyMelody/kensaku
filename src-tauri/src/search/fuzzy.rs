@@ -2,6 +2,49 @@ use crate::indexer::walker::FileEntry;
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 use rayon::prelude::*;
+use std::sync::{Mutex, OnceLock};
+
+/// Process-wide dedicated rayon pool for name fuzzy search. Kept separate from
+/// the global pool so a large name scan cannot starve indexing / extraction
+/// workers, and its size is capped by `name_search_threads`.
+static NAME_POOL: OnceLock<Mutex<Option<rayon::ThreadPool>>> = OnceLock::new();
+
+fn name_pool() -> &'static Mutex<Option<rayon::ThreadPool>> {
+    NAME_POOL.get_or_init(|| Mutex::new(None))
+}
+
+/// Sets the dedicated name-search pool size. The value is clamped to 1..=8;
+/// `0` is treated as the default. If the pool cannot be built, the search
+/// falls back to the global rayon pool.
+pub fn set_name_search_threads(n: usize) {
+    let n = n.clamp(1, 8);
+    match rayon::ThreadPoolBuilder::new()
+        .num_threads(n)
+        .build()
+    {
+        Ok(pool) => {
+            let mut guard = name_pool()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *guard = Some(pool);
+        }
+        Err(_) => {
+            // Pool construction failed; leave the global pool fallback in place.
+        }
+    }
+}
+
+/// Runs `f` on the dedicated name-search pool when one is configured;
+/// otherwise runs it on the global rayon pool.
+fn with_name_pool<R: Send>(f: impl FnOnce() -> R + Send) -> R {
+    let guard = name_pool()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    match guard.as_ref() {
+        Some(pool) => pool.install(f),
+        None => f(),
+    }
+}
 
 /// Computes a 64-bit character presence bitmask for fast prefiltering.
 pub fn compute_char_mask(text: &str) -> u64 {
@@ -86,19 +129,21 @@ impl FuzzySearcher {
         const PARALLEL_THRESHOLD: usize = 20_000;
         let mut scored_indices: Vec<(usize, u32)> = if candidate_indices.len() >= PARALLEL_THRESHOLD
         {
-            candidate_indices
-                .par_iter()
-                .map_init(
-                    || (Matcher::new(Config::DEFAULT.match_paths()), Vec::new()),
-                    |(matcher, char_buf), &orig_idx| {
-                        all_entries.get(orig_idx).and_then(|entry| {
-                            score_entry(&pattern, matcher, char_buf, entry, query_mask, match_path)
-                                .map(|score| (orig_idx, score))
-                        })
-                    },
-                )
-                .flatten()
-                .collect()
+            with_name_pool(|| {
+                candidate_indices
+                    .par_iter()
+                    .map_init(
+                        || (Matcher::new(Config::DEFAULT.match_paths()), Vec::new()),
+                        |(matcher, char_buf), &orig_idx| {
+                            all_entries.get(orig_idx).and_then(|entry| {
+                                score_entry(&pattern, matcher, char_buf, entry, query_mask, match_path)
+                                    .map(|score| (orig_idx, score))
+                            })
+                        },
+                    )
+                    .flatten()
+                    .collect()
+            })
         } else {
             let mut char_buf = Vec::new();
             let mut scored = Vec::new();
@@ -260,6 +305,28 @@ mod tests {
             assert!(
                 results.iter().any(|&(idx, _)| idx == expected_idx),
                 "query {query:?}: {expected} was dropped before scoring"
+            );
+        }
+    }
+
+    #[test]
+    fn dedicated_pool_settings_do_not_change_results() {
+        let entries = fixture();
+        let candidates: Vec<usize> = (0..entries.len()).collect();
+
+        let mut baseline = FuzzySearcher::new();
+        let base = baseline.search("cargo", &entries, &candidates, 50);
+
+        // Exercise the setter across the clamp range, including 0 and oversized
+        // values; results must match the baseline regardless of pool size.
+        for threads in [0, 1, 2, 4, 8, 12, 64] {
+            set_name_search_threads(threads);
+            let mut searcher = FuzzySearcher::new();
+            let results = searcher.search("cargo", &entries, &candidates, 50);
+            assert_eq!(
+                results.iter().map(|(i, _)| *i).collect::<Vec<_>>(),
+                base.iter().map(|(i, _)| *i).collect::<Vec<_>>(),
+                "thread count {threads} changed the name search results"
             );
         }
     }

@@ -64,10 +64,10 @@ const config: Record<string, unknown> = {
   watched_dirs: ["/Users/mira/Documents", "/Users/mira/Pictures", "/Users/mira/Code"],
   excluded_dirs: ["node_modules", ".git"], excluded_extensions: [],
   shortcut: "Alt+Space", max_results: 200, is_setup_complete: params.get("setup") !== "1",
-  semantic_enabled: true, ocr_enabled: true, ocr_engine: "tesseract", theme: "dark",
+  semantic_enabled: true, ocr_enabled: false, ocr_engine: "tesseract", theme: "dark",
   saved_searches: [{ name: "Invoices", query: "invoice type:pdf" }, { name: "This week's screenshots", query: "screenshot modified:7d" }],
   pins: [], show_thumbnails: true, results_view: "grid", crawl_mode: "balanced",
-  auto_update: true, auto_install_updates: true,
+  auto_update: false, auto_install_updates: false,
 };
 
 function search(query: string) {
