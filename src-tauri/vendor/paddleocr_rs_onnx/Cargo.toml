@@ -49,9 +49,14 @@ openvino = ["ort/openvino"]
 
 [lib]
 name = "paddleocr_rs_onnx"
+# Sampan fork: the upstream list also has "cdylib". kensaku only consumes this
+# crate as a Rust library (the C FFI behind the `ffi` feature is unused), and
+# on the x86_64-pc-windows-gnu toolchain the cdylib link fails with
+# "ld.exe: error: export ordinal too large" because the crate exports more
+# symbols than a PE ordinal can address. Dropping "cdylib" keeps GNU builds
+# working; MSVC builds are unaffected.
 crate-type = [
     "lib",
-    "cdylib",
     "staticlib",
 ]
 path = "src/lib.rs"
