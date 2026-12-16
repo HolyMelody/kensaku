@@ -1185,6 +1185,12 @@ impl ContentIndex {
         snippet_for_path(path, query)
     }
 
+    /// Structured snippet hit (snippet text, location, match span) without
+    /// running a document extractor. See [`snippet_hit`].
+    pub fn snippet_hit(&self, path: &Path, query: &str) -> Option<SnippetHit> {
+        snippet_hit(path, query)
+    }
+
     pub fn extract_snippet_from_text_cached(
         content: &str,
         content_lower: &str,
@@ -1233,6 +1239,168 @@ impl ContentIndex {
     pub fn extract_snippet_from_text(content: &str, query: &str) -> Option<String> {
         Self::extract_snippet_from_text_cached(content, &content.to_lowercase(), query)
     }
+}
+
+/// Location of a match inside an extracted document.
+///
+/// Lines and columns are 1-based; `column` counts characters. `page` and
+/// `marker` come from the nearest `--- Page N ---` / `--- Slide N ---` marker
+/// line preceding the match in the extracted text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnippetLocation {
+    pub line: usize,
+    pub column: usize,
+    pub page: Option<usize>,
+    pub marker: Option<String>,
+}
+
+/// Structured snippet hit returned by [`snippet_hit`].
+#[derive(Debug, Clone)]
+pub struct SnippetHit {
+    pub snippet: String,
+    pub location: SnippetLocation,
+    /// Match span inside [`SnippetHit::snippet`], `(start, end)` char offsets,
+    /// half-open, 0-based. `None` when the match could not be re-located.
+    pub span_in_snippet: Option<(usize, usize)>,
+}
+
+/// Case-insensitive first match of any query term in `text`.
+///
+/// Returns `(match_byte_offset, matched_term)`.
+fn first_match_offset(text: &str, query: &str) -> Option<(usize, String)> {
+    let text_lower = text.to_lowercase();
+    let ql = query.to_lowercase();
+    let terms: Vec<String> = ql.split_whitespace().map(str::to_string).collect();
+    let mut best: Option<(usize, String)> = None;
+    for term in &terms {
+        if term.is_empty() {
+            continue;
+        }
+        if let Some(pos) = text_lower.find(term.as_str()) {
+            best = match best {
+                Some((cur, _)) if cur <= pos => best,
+                _ => Some((pos, term.clone())),
+            };
+        }
+    }
+    best
+}
+
+/// Parse `--- Page N ---` / `--- Slide N ---` marker lines.
+fn parse_marker_number(line: &str, keyword: &str) -> Option<usize> {
+    let trimmed = line.trim();
+    let body = trimmed.strip_prefix("---")?.strip_suffix("---")?.trim();
+    let rest = body.strip_prefix(keyword)?;
+    rest.trim().parse::<usize>().ok()
+}
+
+/// Locate the match at char/byte offset `offset` inside `text`.
+///
+/// Public so callers (and tests) can compute line/column/page evidence from
+/// plain extracted text without touching the index.
+pub fn locate_in_text(text: &str, offset: usize) -> SnippetLocation {
+    let clamped = offset.min(text.len());
+    let before = &text[..clamped];
+    let line = before.matches('\n').count() + 1;
+    let line_start = before.rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let column = text[line_start..clamped].chars().count() + 1;
+
+    let mut page: Option<usize> = None;
+    let mut marker: Option<String> = None;
+    for line_text in before.lines() {
+        if let Some(n) = parse_marker_number(line_text, "Page") {
+            page = Some(n);
+            marker = Some(format!("--- Page {n} ---"));
+        } else if let Some(n) = parse_marker_number(line_text, "Slide") {
+            page = Some(n);
+            marker = Some(format!("--- Slide {n} ---"));
+        }
+    }
+
+    SnippetLocation {
+        line,
+        column,
+        page,
+        marker,
+    }
+}
+
+/// Match span inside `cleaned`, shifted by the snippet prefix char count.
+fn span_in_cleaned(prefix: &str, cleaned: &str, term: &str) -> Option<(usize, usize)> {
+    let cleaned_lower = cleaned.to_lowercase();
+    let term_lower = term.to_lowercase();
+    let byte_start = cleaned_lower.find(&term_lower)?;
+    let char_start = cleaned[..byte_start].chars().count();
+    let char_end = char_start + term.chars().count();
+    let off = prefix.chars().count();
+    Some((off + char_start, off + char_end))
+}
+
+/// Build a [`SnippetHit`] from extracted text and a query.
+fn hit_from_text(text: &str, query: &str) -> Option<SnippetHit> {
+    let (pos, term) = first_match_offset(text, query)?;
+
+    let start = pos.saturating_sub(40);
+    let end = std::cmp::min(text.len(), pos + 80);
+    let mut safe_start = start;
+    while !text.is_char_boundary(safe_start) && safe_start > 0 {
+        safe_start -= 1;
+    }
+    let mut safe_end = end;
+    while !text.is_char_boundary(safe_end) && safe_end < text.len() {
+        safe_end += 1;
+    }
+
+    let slice = &text[safe_start..safe_end];
+    let cleaned = slice.replace(['\n', '\r'], " ").trim().to_string();
+    let prefix = if safe_start > 0 { "..." } else { "" };
+    let suffix = if safe_end < text.len() { "..." } else { "" };
+    let snippet = format!("{prefix}{cleaned}{suffix}");
+
+    let span_in_snippet = span_in_cleaned(prefix, &cleaned, &term);
+    let location = locate_in_text(text, pos);
+
+    Some(SnippetHit {
+        snippet,
+        location,
+        span_in_snippet,
+    })
+}
+
+/// Row-level hit for delimited (CSV/TSV) files.
+fn delimited_row_hit<'a>(
+    rows: impl Iterator<Item = &'a str>,
+    query: &str,
+) -> Option<SnippetHit> {
+    let ql = query.to_lowercase();
+    let terms: Vec<String> = ql.split_whitespace().map(str::to_string).collect();
+    for (idx, row) in rows.enumerate() {
+        let lower = row.to_lowercase();
+        if !terms.iter().any(|t| lower.contains(t.as_str())) {
+            continue;
+        }
+        let (pos, term) = first_match_offset(row, query)?;
+        let cleaned = if row.len() <= ROW_SNIPPET_BYTES {
+            row.trim().to_string()
+        } else {
+            let clipped =
+                crate::indexer::extract::delimited::clip_to_char_boundary(row, ROW_SNIPPET_BYTES);
+            format!("{clipped}...")
+        };
+        let span_in_snippet = span_in_cleaned("", &cleaned, &term);
+        let location = SnippetLocation {
+            line: idx + 1,
+            column: pos + 1,
+            page: None,
+            marker: None,
+        };
+        return Some(SnippetHit {
+            snippet: cleaned,
+            location,
+            span_in_snippet,
+        });
+    }
+    None
 }
 
 /// Bytes read when producing a snippet straight from a text file.
@@ -1327,36 +1495,15 @@ pub fn is_delimited_extension(ext_opt: Option<&str>) -> bool {
     )
 }
 
-/// Snippet for a delimited file: the first row that contains a query term.
-/// Each row is one line, so the snippet never splits a row.
-fn delimited_row_snippet<'a>(
-    mut rows: impl Iterator<Item = &'a str>,
-    query: &str,
-) -> Option<String> {
-    let query_lower = query.to_lowercase();
-    let terms: Vec<&str> = query_lower.split_whitespace().collect();
-    if terms.is_empty() {
-        return None;
-    }
-    let row = rows.find(|row| {
-        let lower = row.to_lowercase();
-        terms.iter().any(|term| lower.contains(*term))
-    })?;
-    if row.len() <= ROW_SNIPPET_BYTES {
-        return Some(row.to_string());
-    }
-    let clipped = crate::indexer::extract::delimited::clip_to_char_boundary(row, ROW_SNIPPET_BYTES);
-    Some(format!("{clipped}..."))
-}
-
-/// Builds a snippet without extracting anything.
+/// Structured snippet hit without extracting anything.
 ///
 /// Plain text is read directly; everything else only reads the extraction
-/// cache. See [`ContentIndex::get_snippet_fast`].
-pub fn snippet_for_path(path: &Path, query: &str) -> Option<String> {
+/// cache. See [`ContentIndex::get_snippet_fast`]. Returns the snippet text,
+/// match location and the match span inside the snippet.
+pub fn snippet_hit(path: &Path, query: &str) -> Option<SnippetHit> {
     if crate::indexer::extract::markdown::is_markdown(path) {
         let text = crate::indexer::extract::text::extract_text(path, SNIPPET_READ_LIMIT as usize)?;
-        return ContentIndex::extract_snippet_from_text(&text, query);
+        return hit_from_text(&text, query);
     }
     if is_delimited_extension(path.extension().and_then(|ext| ext.to_str())) {
         let file = fs::File::open(path).ok()?;
@@ -1367,7 +1514,7 @@ pub fn snippet_for_path(path: &Path, query: &str) -> Option<String> {
             .ok()?;
         let hint = crate::indexer::extract::delimited::hint_for_path(path);
         let rows = crate::indexer::extract::delimited::row_blocks(&buffer, truncated, hint);
-        return delimited_row_snippet(rows.iter().map(String::as_str), query);
+        return delimited_row_hit(rows.iter().map(String::as_str), query);
     }
 
     if is_plain_text_extension(path.extension().and_then(|ext| ext.to_str())) {
@@ -1377,14 +1524,19 @@ pub fn snippet_for_path(path: &Path, query: &str) -> Option<String> {
             .read_to_end(&mut buffer)
             .ok()?;
         let text = String::from_utf8_lossy(&buffer);
-        return ContentIndex::extract_snippet_from_text(&text, query);
+        return hit_from_text(&text, query);
     }
 
     let document = crate::indexer::extract::cached_document(path)?;
     if document.text.is_empty() {
         return None;
     }
-    ContentIndex::extract_snippet_from_text(&document.text, query)
+    hit_from_text(&document.text, query)
+}
+
+/// Snippet string for a path, kept for backwards compatibility.
+pub fn snippet_for_path(path: &Path, query: &str) -> Option<String> {
+    snippet_hit(path, query).map(|hit| hit.snippet)
 }
 
 pub fn is_indexable_extension(ext_opt: Option<&str>) -> bool {
@@ -2598,5 +2750,61 @@ mod tests {
             },
         );
         assert_eq!(folded.len(), 2, "folded tier must honor pushdown too");
+    }
+
+    #[test]
+    fn locate_in_text_maps_line_column_and_markers() {
+        let text = "--- Page 1 ---\nintro line\n--- Page 2 ---\ntarget word\n";
+        let target = text.find("target").unwrap();
+        let loc = locate_in_text(text, target);
+        assert_eq!(loc.line, 4);
+        assert_eq!(loc.column, 1);
+        assert_eq!(loc.page, Some(2));
+        assert_eq!(loc.marker, Some("--- Page 2 ---".to_string()));
+
+        let slide = "--- Slide 1 ---\na line\n--- Slide 2 ---\nb target\n";
+        let target = slide.find("target").unwrap();
+        let loc = locate_in_text(slide, target);
+        assert_eq!(loc.line, 4);
+        assert_eq!(loc.column, 3);
+        assert_eq!(loc.page, Some(2));
+        assert_eq!(loc.marker, Some("--- Slide 2 ---".to_string()));
+
+        let plain = "abc\ndef";
+        let loc = locate_in_text(plain, plain.find('d').unwrap());
+        assert_eq!(loc.line, 2);
+        assert_eq!(loc.column, 1);
+        assert_eq!(loc.page, None);
+        assert_eq!(loc.marker, None);
+    }
+
+    #[test]
+    fn snippet_hit_reports_location_column_and_snippet_span() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "kensaku-evidence-hit-{}-{nanos}.txt",
+            std::process::id()
+        ));
+        fs::write(
+            &path,
+            "alpha header line\nbeta needle line\nomega footer line\n",
+        )
+        .unwrap();
+
+        let hit = snippet_hit(&path, "needle").expect("structured snippet hit");
+        let location = hit.location;
+        assert_eq!(location.line, 2);
+        assert_eq!(location.column, 6);
+        assert_eq!(location.page, None);
+        assert_eq!(location.marker, None);
+
+        let (start, end) = hit.span_in_snippet.expect("span inside snippet");
+        let matched = &hit.snippet[start..end];
+        assert_eq!(matched, "needle");
+
+        let _ = fs::remove_file(&path);
     }
 }
