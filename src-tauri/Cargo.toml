@@ -69,6 +69,8 @@ msg_parser = "0.3.6"
 # Undoes msg_parser's hex rendering of binary MAPI properties (the HTML body).
 # Already in the tree via msg_parser; no new download.
 hex = "0.4"
+# Pinyin lazy-load side table for Chinese filename matching (full pinyin + initials).
+pinyin = { version = "0.11", default-features = false, features = ["plain"] }
 
 [dev-dependencies]
 # Builds Flate-compressed image streams for the scanned-PDF decoder tests.
