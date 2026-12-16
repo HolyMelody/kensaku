@@ -2243,6 +2243,10 @@ impl IndexerManager {
         crate::indexer::extract::image::reset_tesseract_probe();
         crate::indexer::extract::set_ocr_enabled(config.ocr_enabled);
         crate::search::fuzzy::set_name_search_threads(config.name_search_threads.clamp(1, 8));
+        crate::search::apply_query_extensions(
+            config.han_variants_enabled,
+            config.pinyin_search_enabled,
+        );
         crate::ocr::set_engine(&config.ocr_engine);
         if !config.ocr_enabled {
             return 0;
@@ -2428,6 +2432,10 @@ impl IndexerManager {
         if ocr_changed {
             crate::indexer::extract::set_ocr_enabled(config.ocr_enabled);
             crate::search::fuzzy::set_name_search_threads(config.name_search_threads.clamp(1, 8));
+            crate::search::apply_query_extensions(
+                config.han_variants_enabled,
+                config.pinyin_search_enabled,
+            );
             crate::ocr::set_engine(&config.ocr_engine);
             crate::indexer::extract::clear_cache();
             let marked = self.metadata.write().mark_ocr_targets_pending();

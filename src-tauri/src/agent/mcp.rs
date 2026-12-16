@@ -2192,6 +2192,10 @@ mod tests {
     #[test]
     fn read_document_returns_resumable_segment() {
         let long_text: String = "segment word ".repeat(120);
+        // `read_document` serves the same extracted text as `read_snippet`,
+        // which trims surrounding whitespace, so the trailing space is not
+        // counted.
+        let expected_chars = long_text.trim_end().chars().count();
         let fixture = fixture_with_files("read-doc", &[("long.txt", long_text.as_str())]);
         let path = fixture.dir.join("long.txt");
 
@@ -2203,7 +2207,7 @@ mod tests {
         assert_eq!(response["result"]["isError"], false);
         let seg = payload(&response);
         assert_eq!(seg["path"].as_str().unwrap(), path.to_string_lossy());
-        assert_eq!(seg["total_chars"], long_text.chars().count());
+        assert_eq!(seg["total_chars"], expected_chars);
         assert!(seg["has_more"].as_bool().unwrap());
         assert!(seg["truncated"].as_bool().unwrap());
         assert!(seg["next_offset"].as_u64().unwrap() > 0);

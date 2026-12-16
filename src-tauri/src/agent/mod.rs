@@ -70,6 +70,10 @@ impl HeadlessIndex {
         // The headless surface must honor the same OCR setting as the GUI.
         crate::indexer::extract::set_ocr_enabled(config.ocr_enabled);
         crate::search::fuzzy::set_name_search_threads(config.name_search_threads.clamp(1, 8));
+        crate::search::apply_query_extensions(
+            config.han_variants_enabled,
+            config.pinyin_search_enabled,
+        );
         crate::indexer::extract::image::set_ocr_max_image_bytes(config.ocr_max_image_bytes);
         crate::indexer::extract::set_content_caps(
             config.content_max_file_size_mb,

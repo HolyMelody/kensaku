@@ -145,6 +145,14 @@ pub struct KensakuConfig {
     /// clamped to 4..=8.
     #[serde(default = "default_name_search_threads")]
     pub name_search_threads: usize,
+    /// Expand Chinese query terms with simplified/traditional character
+    /// variants (query side only; the index is not duplicated). On by default.
+    #[serde(default = "default_true")]
+    pub han_variants_enabled: bool,
+    /// Match Chinese file names by pinyin: full pinyin substring and initials
+    /// prefix, via a lazily built side table. On by default.
+    #[serde(default = "default_true")]
+    pub pinyin_search_enabled: bool,
     /// How the app presents itself: `launcher` (hide on blur/Esc, tray only,
     /// tiny footprint) or `app` (stays open, appears in the dock/taskbar).
     #[serde(default = "default_app_mode")]
@@ -506,6 +514,8 @@ impl Default for KensakuConfig {
             extractors: Vec::new(),
             ocr_enabled: false,
             name_search_threads: default_name_search_threads(),
+            han_variants_enabled: true,
+            pinyin_search_enabled: true,
             ocr_max_image_bytes: 0,
             ocr_languages: Vec::new(),
             ocr_engine: default_ocr_engine(),

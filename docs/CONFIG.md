@@ -53,6 +53,8 @@ verification.
 | `mcp_allow_reindex` | bool | `false` | Allow the MCP `reindex` write tool. |
 | `ocr_enabled` | bool | `false` | Enable OCR for images. OCR is an optional heavyweight capability (model pack download, decoded-image budget, per-image recognition); it ships off by default and can be turned on in settings when needed. |
 | `name_search_threads` | number | half of available parallelism, clamped to 4..=8 | Rayon worker count for the dedicated name fuzzy-search pool. Applied value is clamped to 1..=8; `0` falls back to the default. |
+| `han_variants_enabled` | bool | `true` | Query-side simplified/traditional expansion. A simplified query term also matches its traditional variant (and the other way round) in the file-name fuzzy tier and the BM25 tier. The index is not duplicated. Disable to restore literal-only matching. |
+| `pinyin_search_enabled` | bool | `true` | Match Chinese file names by pinyin through a lazily built side table: full pinyin is matched as substring, initials as prefix. Only applies to ASCII alphanumeric queries of 2-40 characters. |
 | `ocr_engine` | string | `accurate` | `accurate` (PP-OCRv6), `indra` (~27 MB pack), or `tesseract`. |
 | `ocr_max_image_bytes` | number | `0` | Skip OCR above this size; `0` means no limit. |
 | `ocr_languages` | string[] | `[]` | Tesseract language codes (e.g. `["eng", "hin"]`). Empty means English when installed. |
@@ -104,6 +106,9 @@ similarly tunable via `KENSAKU_PARSE_BUDGET_MB` and
   "content_max_text_bytes": 4000000,
   "content_max_semantic_units": 48,
   "ocr_enabled": false,
+  "name_search_threads": 4,
+  "han_variants_enabled": true,
+  "pinyin_search_enabled": true,
   "ocr_engine": "accurate",
   "ocr_languages": ["eng"],
   "theme": "dark",

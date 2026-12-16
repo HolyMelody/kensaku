@@ -835,7 +835,8 @@ impl ContentIndex {
 
         let mut plain_clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
         for &(kind, text) in groups {
-            let sanitized = if contains_near(text) {
+            let near_group = contains_near(text);
+            let sanitized = if near_group {
                 rewrite_near_in_group(text)
             } else {
                 sanitize_query_text(text)
@@ -848,12 +849,39 @@ impl ContentIndex {
                 FieldKind::Name => vec![self.filename_field],
                 FieldKind::Content => vec![self.content_field],
             };
-            let mut parser = QueryParser::for_index(&self.index, fields);
+            let mut parser = QueryParser::for_index(&self.index, fields.clone());
             parser.set_conjunction_by_default();
             // `sanitize_query_text` removes every parser metacharacter, so this
             // should always succeed; skip the group if it somehow does not.
             if let Ok(parsed) = parser.parse_query(&sanitized) {
-                plain_clauses.push((Occur::Must, parsed));
+                // Query-side simplified/traditional expansion: the literal term
+                // stays the first `Should` clause and each variant is OR-ed in,
+                // so recall only grows for han terms that actually have variants.
+                let variants = if near_group || !crate::search::han_variants_enabled() {
+                    Vec::new()
+                } else {
+                    crate::query::han_variants::expand_term(text)
+                };
+                if variants.is_empty() {
+                    plain_clauses.push((Occur::Must, parsed));
+                } else {
+                    let mut clauses: Vec<(Occur, Box<dyn Query>)> =
+                        Vec::with_capacity(1 + variants.len());
+                    clauses.push((Occur::Should, parsed));
+                    for variant in variants {
+                        let variant_text = sanitize_query_text(&variant);
+                        if variant_text.trim().is_empty() {
+                            continue;
+                        }
+                        let mut variant_parser =
+                            QueryParser::for_index(&self.index, fields.clone());
+                        variant_parser.set_conjunction_by_default();
+                        if let Ok(variant_query) = variant_parser.parse_query(&variant_text) {
+                            clauses.push((Occur::Should, variant_query));
+                        }
+                    }
+                    plain_clauses.push((Occur::Must, Box::new(BooleanQuery::new(clauses))));
+                }
             }
         }
 

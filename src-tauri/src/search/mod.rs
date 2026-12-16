@@ -11,10 +11,44 @@ use crate::search::fuzzy::FuzzySearcher;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
 /// Hard cap for `mode:exhaustive` result enumeration.
 const EXHAUSTIVE_LIMIT: usize = 10_000;
+
+/// Process-wide switches for the two query-side extensions. Both default to
+/// on and are set from `KensakuConfig` whenever the config is loaded or saved.
+static HAN_VARIANTS_ENABLED: AtomicBool = AtomicBool::new(true);
+static PINYIN_SEARCH_ENABLED: AtomicBool = AtomicBool::new(true);
+
+/// Enables/disables simplified-traditional query expansion.
+pub fn set_han_variants_enabled(enabled: bool) {
+    HAN_VARIANTS_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
+/// Whether simplified-traditional query expansion is active.
+pub fn han_variants_enabled() -> bool {
+    HAN_VARIANTS_ENABLED.load(Ordering::Relaxed)
+}
+
+/// Enables/disables pinyin matching over Chinese file names.
+pub fn set_pinyin_search_enabled(enabled: bool) {
+    PINYIN_SEARCH_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
+/// Whether pinyin matching is active.
+pub fn pinyin_search_enabled() -> bool {
+    PINYIN_SEARCH_ENABLED.load(Ordering::Relaxed)
+}
+
+/// Applies both query-side extension switches from config values. Called
+/// wherever the config is loaded or saved, next to the other process-wide
+/// settings (`set_ocr_enabled`, `set_name_search_threads`).
+pub fn apply_query_extensions(han_variants: bool, pinyin_search: bool) {
+    set_han_variants_enabled(han_variants);
+    set_pinyin_search_enabled(pinyin_search);
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum MatchType {
@@ -1191,6 +1225,49 @@ impl SearchDispatcher {
                 fuzzy_searcher.search(&fuzzy_text, &entries, &candidate_indices, limit * 3);
             for (rank, (orig_idx, _score)) in fuzzy_matches.into_iter().enumerate() {
                 fuzzy_ranks.insert(orig_idx, rank + 1);
+            }
+
+            // 3a. Query-side variant expansion: a simplified term also matches
+            // traditional names (and the other way round). Variant hits are
+            // appended after the literal hits so the existing ranking order is
+            // unchanged; at most `MAX_VARIANT_SCANS` extra scans per query.
+            const MAX_VARIANT_SCANS: usize = 8;
+            if han_variants_enabled() && !has_near {
+                let mut scans = 0usize;
+                for term in &fuzzy_terms {
+                    for variant in crate::query::han_variants::expand_term(term) {
+                        if scans >= MAX_VARIANT_SCANS {
+                            break;
+                        }
+                        scans += 1;
+                        for (orig_idx, _score) in
+                            fuzzy_searcher.search(&variant, &entries, &candidate_indices, limit * 3)
+                        {
+                            if !fuzzy_ranks.contains_key(&orig_idx) {
+                                let next_rank = fuzzy_ranks.len() + 1;
+                                fuzzy_ranks.insert(orig_idx, next_rank);
+                            }
+                        }
+                    }
+                    if scans >= MAX_VARIANT_SCANS {
+                        break;
+                    }
+                }
+            }
+
+            // 3b. Pinyin side table: full pinyin (substring) and initials
+            // (prefix) matching for Chinese file names. Only runs for
+            // ASCII alphanumeric queries; the table is built lazily and keyed
+            // by the metadata generation.
+            if pinyin_search_enabled() && pinyin::is_pinyin_query(&fuzzy_text) {
+                for orig_idx in
+                    pinyin::search_pinyin(&fuzzy_text, &entries, generation, limit * 3)
+                {
+                    if candidate_set.contains(orig_idx) && !fuzzy_ranks.contains_key(&orig_idx) {
+                        let next_rank = fuzzy_ranks.len() + 1;
+                        fuzzy_ranks.insert(orig_idx, next_rank);
+                    }
+                }
             }
         }
 
@@ -2692,6 +2769,105 @@ mod tests {
         assert_eq!(matched, "needle");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn han_variant_query_matches_traditional_names_and_content() {
+        use crate::indexer::metadata_db::MetadataDb;
+
+        let temp = temp_index("han-variants");
+        let index = temp.index.as_ref().unwrap();
+
+        // Traditional file name, body unrelated to the query.
+        let trad_path = PathBuf::from("/tmp/kensaku/han/年度報告.txt");
+        index
+            .add_or_update(
+                &trad_path,
+                "年度報告.txt",
+                "no match here",
+                0,
+                0,
+                Some("txt"),
+            )
+            .expect("add traditional name doc");
+        // Simplified body behind a neutral file name.
+        let simp_path = PathBuf::from("/tmp/kensaku/han/notes.txt");
+        index
+            .add_or_update(
+                &simp_path,
+                "notes.txt",
+                "这是一份年度报告正文",
+                0,
+                0,
+                Some("txt"),
+            )
+            .expect("add simplified content doc");
+        index.commit().unwrap();
+
+        let db = MetadataDb::open_in_dir(&temp.dir).expect("open metadata db");
+        let mut trad = entry(1, &trad_path.to_string_lossy(), "年度報告.txt");
+        trad.extension = Some("txt");
+        trad.char_bloom = crate::search::fuzzy::compute_char_mask("年度報告.txt");
+        let mut simp = entry(2, &simp_path.to_string_lossy(), "notes.txt");
+        simp.extension = Some("txt");
+        simp.char_bloom = crate::search::fuzzy::compute_char_mask("notes.txt");
+        db.upsert(&trad).expect("insert trad");
+        db.upsert(&simp).expect("insert simp");
+        let metadata = MetadataStore::with_db(db);
+
+        // Simplified query reaches the traditional file name (fuzzy variant
+        // expansion) and the simplified body (literal BM25).
+        let response =
+            SearchDispatcher::search_response("报告", &metadata, &temp.index, None, false, 10, 0);
+        let paths: Vec<&str> = response.results.iter().map(|r| r.path.as_str()).collect();
+        assert!(
+            paths.iter().any(|p| p.ends_with("年度報告.txt")),
+            "simplified query should match a traditional file name, got {paths:?}"
+        );
+        assert!(
+            paths.iter().any(|p| p.ends_with("notes.txt")),
+            "simplified query should match simplified content, got {paths:?}"
+        );
+
+        // Traditional query reaches simplified content through the OR-ed
+        // variant clause in the BM25 group.
+        let response =
+            SearchDispatcher::search_response("報告", &metadata, &temp.index, None, false, 10, 0);
+        let paths: Vec<&str> = response.results.iter().map(|r| r.path.as_str()).collect();
+        assert!(
+            paths.iter().any(|p| p.ends_with("notes.txt")),
+            "traditional query should match simplified content, got {paths:?}"
+        );
+    }
+
+    #[test]
+    fn pinyin_query_matches_chinese_names_by_full_pinyin_and_initials() {
+        use crate::indexer::metadata_db::MetadataDb;
+
+        let temp = temp_index("pinyin-search");
+        let index = temp.index.as_ref().unwrap();
+        let path = PathBuf::from("/tmp/kensaku/py/年度报告-2026.pdf");
+        index
+            .add_or_update(&path, "年度报告-2026.pdf", "annual report", 0, 0, Some("pdf"))
+            .expect("add pinyin doc");
+        index.commit().unwrap();
+
+        let db = MetadataDb::open_in_dir(&temp.dir).expect("open metadata db");
+        let mut item = entry(1, &path.to_string_lossy(), "年度报告-2026.pdf");
+        item.extension = Some("pdf");
+        item.char_bloom = crate::search::fuzzy::compute_char_mask("年度报告-2026.pdf");
+        db.upsert(&item).expect("insert pinyin entry");
+        let metadata = MetadataStore::with_db(db);
+
+        for query in ["niandubaogao", "niandu", "ndbg"] {
+            let response =
+                SearchDispatcher::search_response(query, &metadata, &temp.index, None, false, 10, 0);
+            let paths: Vec<&str> = response.results.iter().map(|r| r.path.as_str()).collect();
+            assert!(
+                paths.iter().any(|p| p.ends_with("年度报告-2026.pdf")),
+                "pinyin query {query:?} should find the Chinese-named file, got {paths:?}"
+            );
+        }
     }
 
     #[test]

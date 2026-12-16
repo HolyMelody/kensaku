@@ -191,6 +191,19 @@ response. Exit codes: `0` ok, `1` runtime failure, `2` usage, `3` no index
 - Honors the watched folders and exclusions configured in the app.
 - Ranked mode fuses fuzzy filename, BM25 content, and static-vector tiers with
   RRF; semantic-only hits below a model-dependent cosine floor are dropped.
+- **Chinese queries.** `han_variants_enabled` (default on) expands a Han query
+  term with simplified/traditional variants on the query side only (file-name
+  fuzzy tier and BM25 tier, OR-ed with the literal term; the index is not
+  duplicated). `pinyin_search_enabled` (default on) matches Chinese file names
+  by pinyin through a lazy table built from the current entries and keyed by
+  index generation: full pinyin as a substring, initials as a prefix, for
+  ASCII alphanumeric queries of 2-40 characters. Variant and pinyin hits are
+  appended after literal hits, so `match_spans` reflect literal matches only.
+- **Evidence fields.** Every ranked result carries `score_breakdown` (its
+  components sum to `final_score`, which equals `score`), `match_spans`
+  (half-open char offsets of literal matches in `filename`/`path`/`snippet`/
+  `content`), and `location` (1-based line/column plus optional PDF/slide page
+  and marker) when the content match could be located.
 - `exhaustive` skips the ranked tiers and enumerates by path, capped at 10,000.
 - No index → tools return a clear error; they never create one.
 - Daemon-first sessions avoid opening SQLite, Tantivy or the embedding table in

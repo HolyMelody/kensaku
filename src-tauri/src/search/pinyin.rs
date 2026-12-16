@@ -27,6 +27,13 @@ type EntryId = u32;
 struct PinyinIndex {
     /// Index generation this table was built for.
     generation: u64,
+    /// Pointer and length of the entry slice the table was built from. In one
+    /// process the metadata store keeps the same snapshot for a given
+    /// generation, so these are stable; they also keep independent stores
+    /// that happen to share a generation number (tests) from reusing each
+    /// other's table.
+    source_ptr: usize,
+    source_len: usize,
     /// Full pinyin / ASCII key -> sorted, deduplicated entry indices.
     full: HashMap<String, Vec<EntryId>>,
     /// Initials key -> sorted, deduplicated entry indices.
@@ -92,6 +99,8 @@ impl PinyinIndex {
 
         Self {
             generation,
+            source_ptr: entries.as_ptr() as usize,
+            source_len: entries.len(),
             full,
             initials,
         }
@@ -110,9 +119,9 @@ fn push_index(map: &mut HashMap<String, Vec<EntryId>>, key: String, idx: EntryId
 /// Searches the lazy pinyin side table.
 ///
 /// The table is built on first use and rebuilt whenever `generation` differs
-/// from the cached generation. Non-pinyin queries return an empty result
-/// without touching the cache. Hits are returned sorted by entry index and
-/// truncated to `limit`.
+/// from the cached generation (or the entry slice itself is a different one).
+/// Non-pinyin queries return an empty result without touching the cache. Hits
+/// are returned sorted by entry index and truncated to `limit`.
 pub fn search_pinyin(
     query: &str,
     entries: &[FileEntry],
@@ -130,7 +139,11 @@ pub fn search_pinyin(
         .unwrap_or_else(|poisoned| poisoned.into_inner());
 
     let stale = match cache.as_ref() {
-        Some(index) => index.generation != generation,
+        Some(index) => {
+            index.generation != generation
+                || index.source_ptr != entries.as_ptr() as usize
+                || index.source_len != entries.len()
+        }
         None => true,
     };
     if stale {
