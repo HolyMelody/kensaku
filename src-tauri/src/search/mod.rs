@@ -26,6 +26,55 @@ pub enum MatchType {
     Both,
 }
 
+/// Decomposed score for one result. Components sum (before the non-negative
+/// clamp) to [`ScoreBreakdown::final_score`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct ScoreBreakdown {
+    /// Raw RRF sum before normalization.
+    pub rrf_raw: f64,
+    /// RRF normalized to `[0, 1]` against the top candidate in this result set.
+    pub rrf_norm: f64,
+    /// Exact substring bonus in the file name (+0.20 or 0).
+    pub name_exact_bonus: f64,
+    /// Prefix bonus in the file name (+0.15 or 0).
+    pub name_prefix_bonus: f64,
+    /// Recency bonus from modification time.
+    pub recency_bonus: f64,
+    /// Frecency bonus from usage history (0 when never opened).
+    pub frecency_bonus: f64,
+    /// Bounded depth penalty, always non-positive.
+    pub depth_penalty: f64,
+    /// Final non-negative score, equal to [`SearchResult::score`].
+    pub final_score: f64,
+}
+
+/// One matched substring inside a result field.
+///
+/// `unit` is always `"char"`; offsets are 0-based, half-open character
+/// offsets. `field` is `filename` / `path` / `snippet` / `content`;
+/// `source` is `name` / `content` / `content_folded` / `semantic`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MatchSpan {
+    pub field: String,
+    pub unit: String,
+    pub start: usize,
+    pub end: usize,
+    pub source: String,
+}
+
+/// Location of a match inside an extracted document.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct MatchLocation {
+    /// 1-based line number in the extracted text.
+    pub line: usize,
+    /// 1-based character column on that line.
+    pub column: usize,
+    /// Page number from the nearest preceding `--- Page N ---` marker.
+    pub page: Option<usize>,
+    /// Raw marker line, e.g. `"--- Page 3 ---"` or `"--- Slide 2 ---"`.
+    pub marker: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchResult {
     pub path: String,
@@ -43,6 +92,15 @@ pub struct SearchResult {
     /// Other paths in this version group (empty when not grouped).
     #[serde(default)]
     pub group_paths: Vec<String>,
+    /// Score components behind [`SearchResult::score`].
+    #[serde(default)]
+    pub score_breakdown: ScoreBreakdown,
+    /// Matched substrings per field, char offsets.
+    #[serde(default)]
+    pub match_spans: Vec<MatchSpan>,
+    /// Location of the content match, when one was located.
+    #[serde(default)]
+    pub location: Option<MatchLocation>,
 }
 
 fn one() -> usize {
@@ -1533,7 +1591,7 @@ impl SearchDispatcher {
                 };
 
                 let usage = metadata.get_usage(&entry.path);
-                let score = finalize_score(
+                let breakdown = finalize_score_breakdown(
                     cand.rrf_score,
                     max_rrf,
                     entry,
@@ -1542,6 +1600,8 @@ impl SearchDispatcher {
                     now_sec,
                     usage,
                 );
+                let score = breakdown.final_score;
+                let match_spans = name_path_spans(entry, &path, &fuzzy_terms);
 
                 Some(SearchResult {
                     path: path.to_string_lossy().to_string(),
@@ -1555,6 +1615,9 @@ impl SearchDispatcher {
                     best_range: cand.best_range,
                     group_count: 1,
                     group_paths: Vec::new(),
+                    score_breakdown: breakdown,
+                    match_spans,
+                    location: None,
                 })
             })
             .collect();
@@ -1583,14 +1646,52 @@ impl SearchDispatcher {
         // consults the extraction cache, so the query path never runs a PDF,
         // Office or OCR extractor (the previous `read_text_content` fallback
         // did, which is what made queries take seconds on document-heavy
-        // indexes).
+        // indexes). The structured hit also fills the content match location
+        // and the snippet match span.
         if with_snippets && !search_text.is_empty() {
             for item in results.iter_mut().take(20) {
                 if item.is_dir {
                     continue;
                 }
                 if let Some(ci) = content_index.as_ref() {
-                    item.snippet = ci.get_snippet_fast(Path::new(&item.path), search_text);
+                    if let Some(hit) = ci.snippet_hit(Path::new(&item.path), search_text) {
+                        item.snippet = Some(hit.snippet);
+                        item.location = Some(MatchLocation {
+                            line: hit.location.line,
+                            column: hit.location.column,
+                            page: hit.location.page,
+                            marker: hit.location.marker,
+                        });
+                        if let Some((start, end)) = hit.span_in_snippet {
+                            let source = match item.match_type {
+                                MatchType::ContentFolded => "content_folded",
+                                MatchType::Semantic => "semantic",
+                                _ => "content",
+                            };
+                            item.match_spans.push(MatchSpan {
+                                field: "snippet".to_string(),
+                                unit: "char".to_string(),
+                                start,
+                                end,
+                                source: source.to_string(),
+                            });
+                        }
+                    } else {
+                        item.snippet = ci.get_snippet_fast(Path::new(&item.path), search_text);
+                    }
+                }
+                // Semantic tier: keep the original `best_range` as-is, but
+                // expose its range as a semantic span when present.
+                if item.match_type == MatchType::Semantic {
+                    if let Some((start, end)) = item.best_range {
+                        item.match_spans.push(MatchSpan {
+                            field: "content".to_string(),
+                            unit: "char".to_string(),
+                            start,
+                            end,
+                            source: "semantic".to_string(),
+                        });
+                    }
                 }
             }
         }
@@ -1675,11 +1776,87 @@ fn semantic_only_limit(limit: usize) -> usize {
     (limit / 10).clamp(1, 5)
 }
 
-/// Final score for a fused candidate.
+/// Decomposed score for a fused candidate.
 ///
 /// RRF is normalized to `[0, 1]` before bonuses so scores are comparable
 /// regardless of how many tiers matched. The depth penalty is bounded (max
 /// `-0.10`) and can never push a score below zero.
+fn finalize_score_breakdown(
+    rrf_score: f64,
+    max_rrf: f64,
+    entry: &FileEntry,
+    path: &Path,
+    search_text_lower: &str,
+    now_sec: u64,
+    usage: (u32, u64),
+) -> ScoreBreakdown {
+    let rrf_raw = rrf_score;
+    let rrf_norm = if max_rrf > 0.0 {
+        rrf_score / max_rrf
+    } else {
+        0.0
+    };
+
+    // Exact substring in name: +0.20
+    let name_lower = entry.name.to_lowercase();
+    let name_exact_bonus = if !search_text_lower.is_empty()
+        && name_lower.contains(search_text_lower)
+    {
+        0.20
+    } else {
+        0.0
+    };
+
+    // Prefix in name: +0.15
+    let name_prefix_bonus = if !search_text_lower.is_empty()
+        && name_lower.starts_with(search_text_lower)
+    {
+        0.15
+    } else {
+        0.0
+    };
+
+    // Smooth recency decay: +0.10 * exp(-age_days / 7)
+    let age_days = (now_sec.saturating_sub(entry.modified) as f64) / 86400.0;
+    let recency_bonus = 0.10 * (-age_days / 7.0).exp();
+
+    // Frecency bonus: +0.08 * log1p(opens) * exp(-last_open_days / 14)
+    let (opens, last_open) = usage;
+    let frecency_bonus = if opens > 0 {
+        let last_open_days = (now_sec.saturating_sub(last_open) as f64) / 86400.0;
+        0.08 * (opens as f64).ln_1p() * (-last_open_days / 14.0).exp()
+    } else {
+        0.0
+    };
+
+    // Bounded depth penalty: at most -0.10, saturating at depth 20.
+    let depth = path.components().count();
+    let depth_penalty = -0.10 * ((depth as f64) / 20.0).min(1.0);
+
+    let pre = rrf_norm
+        + name_exact_bonus
+        + name_prefix_bonus
+        + recency_bonus
+        + frecency_bonus
+        + depth_penalty;
+    let final_score = pre.max(0.0);
+
+    ScoreBreakdown {
+        rrf_raw,
+        rrf_norm,
+        name_exact_bonus,
+        name_prefix_bonus,
+        recency_bonus,
+        frecency_bonus,
+        depth_penalty,
+        final_score,
+    }
+}
+
+/// Final score for a fused candidate, kept as a thin wrapper over
+/// [`finalize_score_breakdown`]. Retained for existing tests; the library
+/// ranking path goes through [`finalize_score_breakdown`] directly.
+#[allow(dead_code)]
 fn finalize_score(
     rrf_score: f64,
     max_rrf: f64,
@@ -1689,40 +1866,77 @@ fn finalize_score(
     now_sec: u64,
     usage: (u32, u64),
 ) -> f64 {
-    let base = if max_rrf > 0.0 {
-        rrf_score / max_rrf
-    } else {
-        0.0
-    };
-    let mut score = base;
+    finalize_score_breakdown(
+        rrf_score,
+        max_rrf,
+        entry,
+        path,
+        search_text_lower,
+        now_sec,
+        usage,
+    )
+    .final_score
+}
 
-    // Exact substring in name: +0.20
+/// Character offset of a byte offset inside `text`.
+fn char_offset(text: &str, byte: usize) -> usize {
+    text[..byte.min(text.len())].chars().count()
+}
+
+/// Filename/path literal-substring spans for one result.
+///
+/// Each positive query term is matched case-insensitively as a literal
+/// substring in the file name and in the path. Spans are capped at 16,
+/// sorted by start position and de-duplicated.
+fn name_path_spans(entry: &FileEntry, path: &Path, terms: &[&str]) -> Vec<MatchSpan> {
+    let mut spans: Vec<MatchSpan> = Vec::new();
     let name_lower = entry.name.to_lowercase();
-    if !search_text_lower.is_empty() && name_lower.contains(search_text_lower) {
-        score += 0.20;
+    let path_lower = path.to_string_lossy().to_lowercase();
+    let mut seen: HashSet<(String, usize, usize)> = HashSet::new();
+
+    for term in terms {
+        if term.is_empty() {
+            continue;
+        }
+        let term_lower = term.to_lowercase();
+        let term_chars = term.chars().count();
+
+        if let Some(byte_start) = name_lower.find(&term_lower) {
+            let start = char_offset(&name_lower, byte_start);
+            let end = start + term_chars;
+            if seen.insert(("filename".to_string(), start, end)) {
+                spans.push(MatchSpan {
+                    field: "filename".to_string(),
+                    unit: "char".to_string(),
+                    start,
+                    end,
+                    source: "name".to_string(),
+                });
+            }
+        }
+        if let Some(byte_start) = path_lower.find(&term_lower) {
+            let start = char_offset(&path_lower, byte_start);
+            let end = start + term_chars;
+            if seen.insert(("path".to_string(), start, end)) {
+                spans.push(MatchSpan {
+                    field: "path".to_string(),
+                    unit: "char".to_string(),
+                    start,
+                    end,
+                    source: "name".to_string(),
+                });
+            }
+        }
     }
 
-    // Prefix in name: +0.15
-    if !search_text_lower.is_empty() && name_lower.starts_with(search_text_lower) {
-        score += 0.15;
-    }
-
-    // Smooth recency decay: +0.10 * exp(-age_days / 7)
-    let age_days = (now_sec.saturating_sub(entry.modified) as f64) / 86400.0;
-    score += 0.10 * (-age_days / 7.0).exp();
-
-    // Frecency bonus: +0.08 * log1p(opens) * exp(-last_open_days / 14)
-    let (opens, last_open) = usage;
-    if opens > 0 {
-        let last_open_days = (now_sec.saturating_sub(last_open) as f64) / 86400.0;
-        score += 0.08 * (opens as f64).ln_1p() * (-last_open_days / 14.0).exp();
-    }
-
-    // Bounded depth penalty: at most -0.10, saturating at depth 20.
-    let depth = path.components().count();
-    score -= 0.10 * ((depth as f64) / 20.0).min(1.0);
-
-    score.max(0.0)
+    spans.sort_by(|a, b| {
+        a.start
+            .cmp(&b.start)
+            .then_with(|| a.field.cmp(&b.field))
+            .then_with(|| a.source.cmp(&b.source))
+    });
+    spans.truncate(16);
+    spans
 }
 
 /// Candidate membership for fusion. When the candidate list already covers
@@ -1809,6 +2023,9 @@ fn exhaustive_results(
                     best_range: None,
                     group_count: 1,
                     group_paths: Vec::new(),
+                    score_breakdown: ScoreBreakdown::default(),
+                    match_spans: Vec::new(),
+                    location: None,
                 });
             }
         }
@@ -1844,6 +2061,9 @@ fn exhaustive_results(
                 best_range: None,
                 group_count: 1,
                 group_paths: Vec::new(),
+                score_breakdown: ScoreBreakdown::default(),
+                match_spans: Vec::new(),
+                location: None,
             });
         }
     }
@@ -2190,6 +2410,9 @@ mod tests {
             best_range: None,
             group_count: 1,
             group_paths: Vec::new(),
+            score_breakdown: ScoreBreakdown::default(),
+            match_spans: Vec::new(),
+            location: None,
         }
     }
 
@@ -2393,6 +2616,84 @@ mod tests {
     }
 
     #[test]
+    fn evidence_fields_carry_location_spans_and_breakdown() {
+        use crate::indexer::metadata_db::MetadataDb;
+        use std::fs;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let temp = temp_index("evidence");
+        let index = temp.index.as_ref().unwrap();
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "kensaku-evidence-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let file_path = dir.join("needle-notes.txt");
+        let file_path_str = file_path.to_string_lossy().into_owned();
+        let body = "alpha header line\nbeta needle line\nomega footer line\n";
+        fs::write(&file_path, body).unwrap();
+        let name = "needle-notes.txt";
+
+        index
+            .add_or_update(&file_path, name, body, 0, 0, Some("txt"))
+            .expect("add document");
+        index.commit().unwrap();
+
+        let db = MetadataDb::open_in_dir(&temp.dir).expect("open metadata db");
+        db.upsert(&entry(1, &file_path_str, name))
+            .expect("insert entry");
+        let metadata = MetadataStore::with_db(db);
+
+        let response = SearchDispatcher::search_response(
+            "needle",
+            &metadata,
+            &temp.index,
+            None,
+            false,
+            10,
+            0,
+        );
+
+        let result = response
+            .results
+            .iter()
+            .find(|r| r.path == file_path_str)
+            .expect("evidence file should be found");
+
+        // Score consistency: result score equals the breakdown final score.
+        assert_eq!(result.score, result.score_breakdown.final_score);
+
+        // Content location: line 2, column 6 ("beta needle line").
+        let location = result.location.as_ref().expect("location should be attached");
+        assert_eq!(location.line, 2);
+        assert_eq!(location.column, 6);
+
+        // Filename span: "needle" at the start of "needle-notes.txt".
+        let filename_span = result
+            .match_spans
+            .iter()
+            .find(|s| s.field == "filename" && s.source == "name")
+            .expect("filename span");
+        assert_eq!((filename_span.start, filename_span.end), (0, 6));
+
+        // Snippet span text equals the query term.
+        let snippet_span = result
+            .match_spans
+            .iter()
+            .find(|s| s.field == "snippet")
+            .expect("snippet span");
+        let matched = &result.snippet.as_ref().unwrap()[snippet_span.start..snippet_span.end];
+        assert_eq!(matched, "needle");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn search_collapses_a_screenshot_burst_from_metadata() {
         let temp = temp_index("burst-search");
         let db = MetadataDb::open_in_dir(&temp.dir).expect("open metadata db");
@@ -2564,6 +2865,33 @@ mod tests {
         let very_deep = Path::new("/a/b/c/d/e/f/g/h/i/j/k/l/m/n/o/p/q/r/s/t/u/v/w/x/y/z.rs");
         let bottom = finalize_score(0.0, 1.0, &deep, very_deep, "", now, (0, 0));
         assert_eq!(bottom, 0.0);
+    }
+
+    #[test]
+    fn breakdown_components_sum_to_final_score() {
+        let now = 1_700_000_000u64;
+        let entry = entry(1, "/alpha/notes.txt", "notes.txt");
+        let path = Path::new("/alpha/notes.txt");
+        let breakdown = finalize_score_breakdown(0.5, 1.0, &entry, path, "alpha", now, (0, 0));
+
+        let sum = breakdown.rrf_norm
+            + breakdown.name_exact_bonus
+            + breakdown.name_prefix_bonus
+            + breakdown.recency_bonus
+            + breakdown.frecency_bonus
+            + breakdown.depth_penalty;
+        assert!(
+            (sum - breakdown.final_score).abs() < 1e-9,
+            "sum={sum} final={}",
+            breakdown.final_score
+        );
+        assert!(
+            (finalize_score(0.5, 1.0, &entry, path, "alpha", now, (0, 0))
+                - breakdown.final_score)
+                .abs()
+                < 1e-12
+        );
+        assert_eq!(breakdown.rrf_raw, 0.5);
     }
 
     #[test]
@@ -2870,6 +3198,9 @@ mod tests {
                     best_range: None,
                     group_count: 1,
                     group_paths: Vec::new(),
+                    score_breakdown: ScoreBreakdown::default(),
+                    match_spans: Vec::new(),
+                    location: None,
                 }
             })
             .collect()

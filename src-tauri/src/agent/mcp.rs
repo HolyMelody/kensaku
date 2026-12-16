@@ -192,7 +192,7 @@ fn tool_definitions(reindex_enabled: bool, visual_available: bool) -> Vec<Value>
         }),
         json!({
             "name": "search",
-            "description": "Search the local Kensaku index (file names, paths and document contents). Read-only. Returns ranked results with bounded snippets and a cursor for the next page.",
+            "description": "Search the local Kensaku index (file names, paths and document contents). Read-only. Returns ranked results with bounded snippets and a cursor for the next page. Each result carries evidence fields: score_breakdown (score components), match_spans (char offsets per field) and location (line/column/page).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -664,6 +664,9 @@ fn run_search(
                 "match_type": result.match_type,
                 "size": result.file_size,
                 "modified": result.modified,
+                "score_breakdown": result.score_breakdown,
+                "match_spans": result.match_spans,
+                "location": result.location,
             })
         })
         .collect();
@@ -770,6 +773,9 @@ fn run_search_keyset(
                 "match_type": result.match_type,
                 "size": result.file_size,
                 "modified": result.modified,
+                "score_breakdown": result.score_breakdown,
+                "match_spans": result.match_spans,
+                "location": result.location,
             })
         })
         .collect();

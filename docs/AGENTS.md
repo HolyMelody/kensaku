@@ -65,7 +65,13 @@ Returns JSON in `content[0].text`:
 {
   "results": [
     { "path": "...", "score": 0.91, "snippet": "...", "match_type": "Both",
-      "size": 1024, "modified": 1761400000 }
+      "size": 1024, "modified": 1761400000,
+      "score_breakdown": { "rrf_raw": 0.05, "rrf_norm": 1.0, "name_exact_bonus": 0.2,
+        "name_prefix_bonus": 0.0, "recency_bonus": 0.09, "frecency_bonus": 0.0,
+        "depth_penalty": -0.01, "final_score": 1.28 },
+      "match_spans": [ { "field": "filename", "unit": "char", "start": 0, "end": 7,
+        "source": "name" } ],
+      "location": { "line": 2, "column": 6, "page": 2, "marker": "--- Page 2 ---" } }
   ],
   "total": 12,
   "mode": "ranked",
@@ -80,8 +86,13 @@ Returns JSON in `content[0].text`:
 
 Snippets are capped at 100 characters and flagged with `snippet_truncated`.
 `match_type` is `FileName`, `Content`, `ContentFolded`, `Semantic`, or `Both`.
-Use `next_cursor` until `has_more` is false. Offsets are capped at 10,000; a page
-at the cap reports `cursor_limit_reached: true` instead of materialising more.
+Evidence fields: `score_breakdown` decomposes the score (RRF normalized, name
+bonuses, recency/frecency, depth penalty); `match_spans` lists matched substrings
+per field (`filename` / `path` / `snippet` / `content`) as half-open char offsets;
+`location` gives the 1-based line/column and, for PDFs/slides, the page number and
+marker. Use `next_cursor` until `has_more` is false. Offsets are capped at 10,000;
+a page at the cap reports `cursor_limit_reached: true` instead of materialising
+more.
 
 #### `read_snippet`
 
