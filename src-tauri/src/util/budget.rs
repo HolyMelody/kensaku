@@ -173,6 +173,17 @@ mod tests {
     }
 
     #[test]
+    fn decode_budget_is_768_mibibytes() {
+        // The decoded-image budget stays at 768 MiB; environment variable
+        // KENSAKU_DECODE_BUDGET_MB may override the runtime value, but the
+        // default itself must not drift.
+        assert_eq!(
+            DEFAULT_DECODE_BUDGET_BYTES,
+            768 * 1024 * 1024
+        );
+    }
+
+    #[test]
     fn reserves_and_releases_on_drop() {
         let budget = leak(100);
         let a = budget.acquire(40);

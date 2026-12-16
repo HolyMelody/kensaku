@@ -135,8 +135,16 @@ pub struct KensakuConfig {
     /// default; read-only tools are always available.
     #[serde(default)]
     pub mcp_allow_reindex: bool,
-    #[serde(default = "default_true")]
+    /// OCR is an optional heavyweight capability (pack download, image decode
+    /// budget, per-image recognition). Disabled by default; enable it on demand
+    /// in settings.
+    #[serde(default)]
     pub ocr_enabled: bool,
+    /// Thread count for the dedicated name-fuzzy-search rayon pool. Clamped to
+    /// 1..=8 when applied; the default is half the available parallelism,
+    /// clamped to 4..=8.
+    #[serde(default = "default_name_search_threads")]
+    pub name_search_threads: usize,
     /// How the app presents itself: `launcher` (hide on blur/Esc, tray only,
     /// tiny footprint) or `app` (stays open, appears in the dock/taskbar).
     #[serde(default = "default_app_mode")]
@@ -235,13 +243,13 @@ pub struct KensakuConfig {
     #[serde(default = "default_results_view")]
     pub results_view: String,
     /// Automatically check for updates on startup and in the background.
-    /// Enabled by default; users can opt out in settings.
-    #[serde(default = "default_true")]
+    /// Disabled by default; opt in in settings.
+    #[serde(default)]
     pub auto_update: bool,
     /// Download and install signed updates without asking, then restart once
-    /// the app is idle. On by default: the setup step and Settings carry the
-    /// opt-out. Installs that must use their own package are skipped.
-    #[serde(default = "default_true")]
+    /// the app is idle. Disabled by default; opt in in settings. Installs that
+    /// must use their own package are skipped.
+    #[serde(default)]
     pub auto_install_updates: bool,
     /// Config schema version, used for one-time migrations.
     #[serde(default)]
@@ -299,6 +307,17 @@ fn default_semantic_model() -> String {
 
 fn default_results_view() -> String {
     "grid".to_string()
+}
+
+/// Default name-search thread count: half the available parallelism, clamped
+/// to 4..=8 so small machines still get a few workers and big ones do not
+/// oversubscribe the index.
+fn default_name_search_threads() -> usize {
+    (std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        / 2)
+        .clamp(4, 8)
 }
 
 fn default_content_depth() -> String {
@@ -361,7 +380,7 @@ pub fn normalize_language(raw: &str) -> Option<String> {
 }
 
 /// Version written by this build; see `parse_and_migrate`.
-pub const CURRENT_CONFIG_VERSION: u32 = 7;
+pub const CURRENT_CONFIG_VERSION: u32 = 8;
 
 /// Extensions skipped entirely (not even indexed by name).
 const DEFAULT_EXCLUDED_EXTENSIONS: &[&str] = &[
@@ -485,7 +504,8 @@ impl Default for KensakuConfig {
             include_ignored: false,
             name_only_dirs: Vec::new(),
             extractors: Vec::new(),
-            ocr_enabled: true,
+            ocr_enabled: false,
+            name_search_threads: default_name_search_threads(),
             ocr_max_image_bytes: 0,
             ocr_languages: Vec::new(),
             ocr_engine: default_ocr_engine(),
@@ -498,8 +518,8 @@ impl Default for KensakuConfig {
             pins: Vec::new(),
             show_thumbnails: true,
             results_view: default_results_view(),
-            auto_update: true,
-            auto_install_updates: true,
+            auto_update: false,
+            auto_install_updates: false,
             config_version: CURRENT_CONFIG_VERSION,
         }
     }
@@ -647,6 +667,17 @@ impl KensakuConfig {
             // codes fall back to auto-detect (None).
             cfg.language = cfg.language.as_deref().and_then(normalize_language);
             cfg.config_version = 7;
+            migrated = true;
+        }
+
+        if cfg.config_version < 8 {
+            // v8: background update checks and unattended installs are off by
+            // default. Existing installs that had either on are turned off
+            // once; the user can opt back in from settings afterwards, which
+            // persists as true because the version is already 8.
+            cfg.auto_update = false;
+            cfg.auto_install_updates = false;
+            cfg.config_version = 8;
             migrated = true;
         }
 
@@ -802,40 +833,40 @@ mod tests {
     #[test]
     fn auto_update_default_and_roundtrip() {
         let mut cfg = KensakuConfig::default();
-        assert!(cfg.auto_update);
-        cfg.auto_update = false;
+        assert!(!cfg.auto_update);
+        cfg.auto_update = true;
         let json = serde_json::to_string(&cfg).unwrap();
         let loaded = KensakuConfig::load_from_str(&json);
-        assert!(!loaded.auto_update);
+        assert!(loaded.auto_update);
 
-        let json_without_flag = json.replace("\"auto_update\":false,", "");
+        let json_without_flag = json.replace("\"auto_update\":true,", "");
         let loaded_defaulted = KensakuConfig::load_from_str(&json_without_flag);
-        assert!(loaded_defaulted.auto_update);
+        assert!(!loaded_defaulted.auto_update);
     }
 
     #[test]
-    fn auto_install_updates_defaults_on_and_roundtrips() {
-        // On by default: the point of automatic updates is not asking. The
-        // switch in setup and Settings is the opt-out, and it must survive a
-        // restart once the user turns it off.
+    fn auto_install_updates_defaults_off_and_roundtrips() {
+        // Off by default: background installs are an explicit opt-in. The
+        // switch in setup and Settings must survive a restart once the user
+        // turns it on.
         let mut cfg = KensakuConfig::default();
         assert!(
-            cfg.auto_install_updates,
-            "automatic updates must default on"
+            !cfg.auto_install_updates,
+            "automatic installs must default off"
         );
-        cfg.auto_install_updates = false;
+        cfg.auto_install_updates = true;
         let json = serde_json::to_string(&cfg).unwrap();
         let loaded = KensakuConfig::load_from_str(&json);
         assert!(
-            !loaded.auto_install_updates,
-            "an explicit opt-out must persist"
+            loaded.auto_install_updates,
+            "an explicit opt-in must persist"
         );
 
-        let json_without_flag = json.replace("\"auto_install_updates\":false,", "");
+        let json_without_flag = json.replace("\"auto_install_updates\":true,", "");
         assert!(!json_without_flag.contains("auto_install_updates"));
         let loaded_defaulted = KensakuConfig::load_from_str(&json_without_flag);
         assert!(
-            loaded_defaulted.auto_install_updates,
+            !loaded_defaulted.auto_install_updates,
             "a config written before this field existed must get the new default"
         );
     }
@@ -870,9 +901,10 @@ mod tests {
         let cfg = KensakuConfig::default();
         assert_eq!(cfg.config_version, CURRENT_CONFIG_VERSION);
         assert!(cfg.skip_hidden);
-        assert!(cfg.auto_update);
-        assert!(cfg.auto_install_updates);
-        assert!(cfg.ocr_enabled);
+        assert!(!cfg.auto_update);
+        assert!(!cfg.auto_install_updates);
+        assert!(!cfg.ocr_enabled);
+        assert!(cfg.name_search_threads >= 4 && cfg.name_search_threads <= 8);
         assert_eq!(cfg.theme, "dark");
     }
 
@@ -1104,7 +1136,7 @@ mod tests {
         assert!(!cfg.excluded_extensions.iter().any(|e| e == "zip"));
         // Missing defaults are filled in by serde.
         assert!(cfg.skip_hidden);
-        assert!(cfg.ocr_enabled);
+        assert!(!cfg.ocr_enabled);
         assert_eq!(cfg.theme, "dark");
     }
 
@@ -1194,6 +1226,67 @@ mod tests {
 
         let junk = legacy.replace("\"ZH\"", "\"klingon\"");
         assert_eq!(KensakuConfig::load_from_str(&junk).language, None);
+    }
+
+    #[test]
+    fn v8_migration_turns_auto_updates_off_for_old_configs() {
+        // A v7-era config that explicitly enabled auto update and unattended
+        // install must be migrated to both off, at version 8.
+        let legacy = r#"{
+            "watched_dirs": [],
+            "excluded_dirs": [],
+            "excluded_extensions": [],
+            "shortcut": "Alt+Space",
+            "max_results": 50,
+            "is_setup_complete": true,
+            "auto_update": true,
+            "auto_install_updates": true,
+            "config_version": 7
+        }"#;
+        let cfg = KensakuConfig::load_from_str(legacy);
+        assert_eq!(cfg.config_version, 8);
+        assert!(!cfg.auto_update);
+        assert!(!cfg.auto_install_updates);
+    }
+
+    #[test]
+    fn v8_migration_keeps_explicit_opt_in_on_current_config() {
+        // A config already at version 8 keeps a stored true value; the
+        // one-time shutdown only applies to pre-v8 configs.
+        let current = r#"{
+            "watched_dirs": [],
+            "excluded_dirs": [],
+            "excluded_extensions": [],
+            "shortcut": "Alt+Space",
+            "max_results": 50,
+            "is_setup_complete": true,
+            "auto_update": true,
+            "auto_install_updates": true,
+            "config_version": 8
+        }"#;
+        let cfg = KensakuConfig::load_from_str(current);
+        assert!(cfg.auto_update);
+        assert!(cfg.auto_install_updates);
+    }
+
+    #[test]
+    fn name_search_threads_default_in_range_and_round_trips() {
+        let cfg = KensakuConfig::default();
+        assert!(cfg.name_search_threads.clamp(1, 8) >= 1);
+        assert!((4..=8).contains(&cfg.name_search_threads));
+
+        let mut explicit = cfg.clone();
+        explicit.name_search_threads = 12;
+        let json = serde_json::to_string(&explicit).unwrap();
+        let (parsed, migrated) = KensakuConfig::parse_and_migrate(&json).unwrap();
+        assert!(!migrated);
+        assert_eq!(parsed.name_search_threads, 12);
+
+        // A config written before the field existed still loads with the default.
+        let mut value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        value.as_object_mut().unwrap().remove("name_search_threads");
+        let (legacy, _) = KensakuConfig::parse_and_migrate(&value.to_string()).unwrap();
+        assert!((4..=8).contains(&legacy.name_search_threads));
     }
 
     #[test]

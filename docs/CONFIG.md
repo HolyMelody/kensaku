@@ -51,7 +51,8 @@ verification.
 | `crawl_mode` | string | `balanced` | `full`, `balanced`, or `eco`. Balanced uses idle priority; eco also paces on battery. |
 | `pause_indexing` | bool | `false` | Pause background crawling; renames/deletes still apply. |
 | `mcp_allow_reindex` | bool | `false` | Allow the MCP `reindex` write tool. |
-| `ocr_enabled` | bool | `true` | Enable OCR for images. |
+| `ocr_enabled` | bool | `false` | Enable OCR for images. OCR is an optional heavyweight capability (model pack download, decoded-image budget, per-image recognition); it ships off by default and can be turned on in settings when needed. |
+| `name_search_threads` | number | half of available parallelism, clamped to 4..=8 | Rayon worker count for the dedicated name fuzzy-search pool. Applied value is clamped to 1..=8; `0` falls back to the default. |
 | `ocr_engine` | string | `accurate` | `accurate` (PP-OCRv6), `indra` (~27 MB pack), or `tesseract`. |
 | `ocr_max_image_bytes` | number | `0` | Skip OCR above this size; `0` means no limit. |
 | `ocr_languages` | string[] | `[]` | Tesseract language codes (e.g. `["eng", "hin"]`). Empty means English when installed. |
@@ -72,10 +73,20 @@ verification.
 | `pins` | string[] | `[]` | Pinned file paths shown on the home screen. |
 | `show_thumbnails` | bool | `true` | Generate and show result thumbnails. |
 | `results_view` | string | `grid` | `grid` or `list`. |
-| `auto_update` | bool | `true` | Check GitHub for updates in the background (about every 12 hours). |
+| `auto_update` | bool | `false` | Check GitHub for updates in the background (about every 12 hours). Off by default; opt in in settings. |
+| `auto_install_updates` | bool | `false` | Download and install signed updates without asking, then restart once the app is idle. Off by default; opt in in settings. |
 | `app_mode` | string | `launcher` | `launcher` (tray, shortcut, hides on blur) or `app` (normal taskbar window). |
 | `close_to_background` | bool | `true` | Closing the window keeps Kensaku running in the tray. |
 | `config_version` | number | internal | Schema version used for one-time migrations. Do not edit. |
+
+## Decode budget
+
+The decoded-image memory budget defaults to **768 MiB**; the decoded-image
+workers wait when a reservation would push the live bytes past that cap.
+Override the runtime budget with the `KENSAKU_DECODE_BUDGET_MB` environment
+variable (integer mebibytes) before starting Kensaku; other budgets are
+similarly tunable via `KENSAKU_PARSE_BUDGET_MB` and
+`KENSAKU_BACKGROUND_DECODE_BUDGET_MB`.
 
 ## Example
 
@@ -92,7 +103,7 @@ verification.
   "content_max_file_size_mb": 100,
   "content_max_text_bytes": 4000000,
   "content_max_semantic_units": 48,
-  "ocr_enabled": true,
+  "ocr_enabled": false,
   "ocr_engine": "accurate",
   "ocr_languages": ["eng"],
   "theme": "dark",
@@ -100,7 +111,8 @@ verification.
   "results_view": "grid",
   "app_mode": "launcher",
   "close_to_background": true,
-  "auto_update": true
+  "auto_update": false,
+  "auto_install_updates": false
 }
 ```
 

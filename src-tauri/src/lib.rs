@@ -381,6 +381,7 @@ pub fn run() {
         config.is_setup_complete, config.app_mode, config.ocr_enabled, config.ocr_engine
     ));
     indexer::extract::set_ocr_enabled(config.ocr_enabled);
+    crate::search::fuzzy::set_name_search_threads(config.name_search_threads.clamp(1, 8));
     indexer::extract::image::set_ocr_max_image_bytes(config.ocr_max_image_bytes);
     indexer::extract::set_ocr_languages(config.ocr_languages.clone());
     indexer::extract::set_content_caps(
