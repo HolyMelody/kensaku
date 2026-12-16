@@ -1,4 +1,5 @@
 pub mod fuzzy;
+pub mod pinyin;
 
 use crate::embed::{ExactScanner, ModelRegistry, UnitStore};
 use crate::indexer::content::{ContentFilters, ContentIndex, FieldKind};
