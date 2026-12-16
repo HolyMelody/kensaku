@@ -1,4 +1,5 @@
 pub mod ast;
+pub mod han_variants;
 pub mod intent;
 pub mod lexer;
 pub mod parser;
