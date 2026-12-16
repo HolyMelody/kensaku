@@ -276,6 +276,115 @@ fn tool_definitions(reindex_enabled: bool, visual_available: bool) -> Vec<Value>
             }
         }),
         json!({
+            "name": "read_document",
+            "description": "Read a bounded character-offset segment of an indexed document, resumable via next_offset. Optionally center on the first case-insensitive query match.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Absolute path of the indexed file to read."
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "default": 0,
+                        "description": "Character offset to start reading from. On continuation, pass next_offset from the previous segment."
+                    },
+                    "max_tokens": {
+                        "type": "integer",
+                        "minimum": 64,
+                        "maximum": 2048,
+                        "default": 256,
+                        "description": "Approximate token budget (about four characters per token); the segment is capped at max_tokens x 4 characters."
+                    },
+                    "query": {
+                        "type": "string",
+                        "description": "Text to center the segment on (case-insensitive)."
+                    }
+                },
+                "required": ["path"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "save_reading_checkpoint",
+            "description": "Record where the reading session stopped for an indexed file: offset, optional note and total character count. Existing summaries are kept.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Absolute path of the indexed file."
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Character offset the reader reached."
+                    },
+                    "note": {
+                        "type": "string",
+                        "description": "Free-form note attached to the checkpoint."
+                    }
+                },
+                "required": ["path", "offset"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "get_reading_checkpoint",
+            "description": "Return the saved checkpoint and summaries for one indexed file, if present.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Absolute path of the indexed file."
+                    }
+                },
+                "required": ["path"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "list_reading_checkpoints",
+            "description": "List all saved reading checkpoints, newest first by updated_at, with summary counts.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "save_reading_summary",
+            "description": "Append a summary covering a character range of an indexed file.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Absolute path of the indexed file."
+                    },
+                    "start": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Character offset where the summarized range starts."
+                    },
+                    "end": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Character offset where the summarized range ends."
+                    },
+                    "summary": {
+                        "type": "string",
+                        "description": "Summary text (non-empty, at most 64 KiB)."
+                    }
+                },
+                "required": ["path", "start", "end", "summary"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
             "name": "regex_search",
             "description": "Bounded regular-expression search over indexed content. Read-only; returns the same pagination and snippet budget as search.",
             "inputSchema": {
@@ -419,6 +528,11 @@ fn call_tool(
         "health_check" => Ok(tool_health_check(session)),
         "search" => tool_search(session, &arguments),
         "read_snippet" => tool_read_snippet(session, &arguments),
+        "read_document" => tool_read_document(session, &arguments),
+        "save_reading_checkpoint" => tool_save_checkpoint(session, &arguments),
+        "get_reading_checkpoint" => tool_get_checkpoint(session, &arguments),
+        "list_reading_checkpoints" => tool_list_checkpoints(session),
+        "save_reading_summary" => tool_save_summary(session, &arguments),
         "index_state" => tool_index_state(session),
         "similar_images" => tool_similar_images(session, &arguments),
         "regex_search" => tool_regex_search(session, &arguments),
@@ -879,6 +993,216 @@ fn tool_read_snippet(session: &AgentSession<'_>, args: &Value) -> Result<Value, 
     }))
 }
 
+/// Applies the same scope / denylist / index checks as `read_snippet` to a
+/// path-bearing ledger tool.
+fn require_readable(session: &AgentSession<'_>, path: &str) -> Result<(), ToolFailure> {
+    let policy = session.policy().map_err(ToolFailure::Execution)?;
+    if !policy.read_allowed(path) {
+        return Err(ToolFailure::Invalid(
+            "Invalid params: path is outside the configured agent scope".to_string(),
+        ));
+    }
+    if !session
+        .contains_path(path)
+        .map_err(ToolFailure::Execution)?
+    {
+        return Err(ToolFailure::Invalid(
+            "Invalid params: path is not part of the index".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn parse_offset(args: &Value, key: &str) -> Result<usize, ToolFailure> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(0),
+        Some(value) => value
+            .as_u64()
+            .map(|n| n as usize)
+            .ok_or_else(|| ToolFailure::Invalid(format!("Invalid params: '{key}' must be an integer"))),
+    }
+}
+
+fn tool_read_document(session: &AgentSession<'_>, args: &Value) -> Result<Value, ToolFailure> {
+    let path = args
+        .get("path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .ok_or_else(|| ToolFailure::Invalid("Invalid params: 'path' is required".to_string()))?;
+    require_readable(session, path)?;
+
+    let offset = parse_offset(args, "offset")?;
+    let max_tokens = match args.get("max_tokens") {
+        None | Some(Value::Null) => 256,
+        Some(value) => value
+            .as_u64()
+            .filter(|tokens| (64..=2048).contains(tokens))
+            .map(|tokens| tokens as usize)
+            .ok_or_else(|| {
+                ToolFailure::Invalid(
+                    "Invalid params: 'max_tokens' must be an integer between 64 and 2048".to_string(),
+                )
+            })?,
+    };
+    let query = optional_string(args, "query")?;
+
+    // In daemon mode the daemon is the single source of truth for document
+    // reads; do not fall back to a local extraction when it rejects the call.
+    if session.is_daemon() {
+        let value = crate::daemon::request(
+            "read_document",
+            json!({
+                "path": path,
+                "offset": offset,
+                "max_tokens": max_tokens,
+                "query": query,
+            }),
+        )
+        .map_err(ToolFailure::Execution)?;
+        return Ok(value);
+    }
+
+    let text = extract_text(Path::new(path))
+        .ok_or_else(|| ToolFailure::Execution(format!("Could not read text from {}", path)))?;
+    let segment = crate::agent::ledger::read_segment(&text, offset, max_tokens * 4, query.as_deref());
+
+    Ok(json!({
+        "path": path,
+        "offset": segment.offset,
+        "next_offset": segment.next_offset,
+        "total_chars": segment.total_chars,
+        "line_start": segment.line_start,
+        "line_end": segment.line_end,
+        "page": segment.page,
+        "text": segment.text,
+        "truncated": segment.truncated,
+        "has_more": segment.has_more,
+        "token_budget": max_tokens,
+    }))
+}
+
+fn tool_save_checkpoint(session: &AgentSession<'_>, args: &Value) -> Result<Value, ToolFailure> {
+    let path = args
+        .get("path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .ok_or_else(|| ToolFailure::Invalid("Invalid params: 'path' is required".to_string()))?;
+    require_readable(session, path)?;
+
+    let offset = parse_offset(args, "offset")?;
+    let note = optional_string(args, "note")?.unwrap_or_default();
+
+    let text = extract_text(Path::new(path));
+    let total_chars = text.as_ref().map(|t| t.chars().count()).unwrap_or(0);
+
+    let updated_at = now_unix_secs();
+    crate::agent::ledger::save_checkpoint(
+        &crate::agent::ledger::default_store_path(),
+        path,
+        offset,
+        total_chars,
+        note.trim(),
+        updated_at,
+    )
+    .map_err(ToolFailure::Execution)?;
+
+    Ok(json!({
+        "saved": true,
+        "path": path,
+        "offset": offset,
+        "updated_at": updated_at,
+    }))
+}
+
+fn tool_get_checkpoint(session: &AgentSession<'_>, args: &Value) -> Result<Value, ToolFailure> {
+    let path = args
+        .get("path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .ok_or_else(|| ToolFailure::Invalid("Invalid params: 'path' is required".to_string()))?;
+    require_readable(session, path)?;
+
+    let store = crate::agent::ledger::default_store_path();
+    let Some(entry) = crate::agent::ledger::get_checkpoint(&store, path) else {
+        return Ok(json!({ "found": false, "path": path }));
+    };
+
+    Ok(json!({
+        "found": true,
+        "path": entry.path,
+        "offset": entry.offset,
+        "total_chars": entry.total_chars,
+        "note": entry.note,
+        "updated_at": entry.updated_at,
+        "summaries": entry.summaries,
+    }))
+}
+
+fn tool_list_checkpoints(session: &AgentSession<'_>) -> Result<Value, ToolFailure> {
+    // Listing does not name a file, so there is no per-path scope to check.
+    let _ = session;
+    let store = crate::agent::ledger::default_store_path();
+    let entries = crate::agent::ledger::list_checkpoints(&store);
+    let checkpoints: Vec<Value> = entries
+        .into_iter()
+        .map(|entry| {
+            let summaries_count = entry.summaries.len();
+            json!({
+                "path": entry.path,
+                "offset": entry.offset,
+                "total_chars": entry.total_chars,
+                "note": entry.note,
+                "updated_at": entry.updated_at,
+                "summaries_count": summaries_count,
+            })
+        })
+        .collect();
+
+    Ok(json!({ "checkpoints": checkpoints }))
+}
+
+fn tool_save_summary(session: &AgentSession<'_>, args: &Value) -> Result<Value, ToolFailure> {
+    let path = args
+        .get("path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .ok_or_else(|| ToolFailure::Invalid("Invalid params: 'path' is required".to_string()))?;
+    require_readable(session, path)?;
+
+    let start = parse_offset(args, "start")?;
+    let end = parse_offset(args, "end")?;
+    let summary = args
+        .get("summary")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ToolFailure::Invalid("Invalid params: 'summary' is required".to_string()))?;
+
+    let store = crate::agent::ledger::default_store_path();
+    let summaries_count = crate::agent::ledger::save_summary(
+        &store,
+        path,
+        start,
+        end,
+        summary,
+        now_unix_secs(),
+    )
+    .map_err(|e| match e.strip_prefix("Invalid params: ") {
+        Some(rest) => ToolFailure::Invalid(format!("Invalid params: {rest}")),
+        None => ToolFailure::Execution(e),
+    })?;
+
+    Ok(json!({
+        "saved": true,
+        "path": path,
+        "start": start,
+        "end": end,
+        "summaries_count": summaries_count,
+    }))
+}
+
 fn tool_index_state(session: &AgentSession<'_>) -> Result<Value, ToolFailure> {
     let state = session.state().map_err(ToolFailure::Execution)?;
     let field = |key: &str| state.get(key).cloned().unwrap_or(Value::Null);
@@ -1264,7 +1588,7 @@ mod tests {
         .expect("tools/list must reply");
 
         let tools = response["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 7);
+        assert_eq!(tools.len(), 12);
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert_eq!(
             names,
@@ -1273,6 +1597,11 @@ mod tests {
                 "search",
                 "read_snippet",
                 "index_state",
+                "read_document",
+                "save_reading_checkpoint",
+                "get_reading_checkpoint",
+                "list_reading_checkpoints",
+                "save_reading_summary",
                 "regex_search",
                 "find_symbol",
                 "similar_images"
@@ -1852,5 +2181,121 @@ mod tests {
         assert_eq!(response["result"]["isError"], false);
         let payload = payload(&response);
         assert!(payload["text"].as_str().unwrap().contains("alpha"));
+    }
+
+    #[test]
+    fn read_document_returns_resumable_segment() {
+        let long_text: String = "segment word ".repeat(120);
+        let fixture = fixture_with_files("read-doc", &[("long.txt", long_text.as_str())]);
+        let path = fixture.dir.join("long.txt");
+
+        let response = call(
+            &fixture,
+            "read_document",
+            json!({ "path": path.to_string_lossy(), "max_tokens": 64 }),
+        );
+        assert_eq!(response["result"]["isError"], false);
+        let seg = payload(&response);
+        assert_eq!(seg["path"].as_str().unwrap(), path.to_string_lossy());
+        assert_eq!(seg["total_chars"], long_text.chars().count());
+        assert!(seg["has_more"].as_bool().unwrap());
+        assert!(seg["truncated"].as_bool().unwrap());
+        assert!(seg["next_offset"].as_u64().unwrap() > 0);
+        assert!(seg["text"].as_str().unwrap().contains("segment"));
+
+        // Continue from next_offset: the second segment advances without overlap.
+        let next = seg["next_offset"].as_u64().unwrap();
+        let second = call(
+            &fixture,
+            "read_document",
+            json!({ "path": path.to_string_lossy(), "offset": next, "max_tokens": 64 }),
+        );
+        let second = payload(&second);
+        assert!(second["next_offset"].as_u64().unwrap() >= next);
+    }
+
+    #[test]
+    fn read_document_refuses_unindexed_file() {
+        let fixture = fixture("read-doc-unindexed");
+        let outside = fixture.dir.join("outside.txt");
+        fs::write(&outside, "not indexed").unwrap();
+
+        let response = call(
+            &fixture,
+            "read_document",
+            json!({ "path": outside.to_string_lossy() }),
+        );
+        assert_eq!(response["error"]["code"], INVALID_PARAMS);
+        assert!(response["error"]["message"].as_str().unwrap().contains("not part of the index"));
+    }
+
+    #[test]
+    fn ledger_checkpoint_and_summary_round_trip_via_mcp() {
+        // Redirect the ledger file into a private temp dir so this test never
+        // touches the real config dir.
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let ledger_dir = std::env::temp_dir().join(format!(
+            "kensaku-ledger-mcp-{}-{}-{}",
+            std::process::id(),
+            seq,
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&ledger_dir).unwrap();
+        let prev = std::env::var_os("KENSAKU_DATA_DIR");
+        // Process-global env redirect is used only to keep this test's ledger
+        // file out of the real config dir.
+        unsafe { std::env::set_var("KENSAKU_DATA_DIR", &ledger_dir) };
+
+        let fixture = fixture_with_files("ledger-mcp", &[("notes.txt", "alpha line\nbeta line\n")]);
+        let path = fixture.dir.join("notes.txt");
+
+        let saved = call(
+            &fixture,
+            "save_reading_checkpoint",
+            json!({ "path": path.to_string_lossy(), "offset": 12, "note": "paused" }),
+        );
+        assert_eq!(saved["result"]["isError"], false);
+        let saved = payload(&saved);
+        assert_eq!(saved["saved"], true);
+        assert_eq!(saved["offset"], 12);
+
+        let got = call(&fixture, "get_reading_checkpoint", json!({ "path": path.to_string_lossy() }));
+        let got = payload(&got);
+        assert_eq!(got["found"], true);
+        assert_eq!(got["offset"], 12);
+        assert_eq!(got["note"], "paused");
+        assert!(got["summaries"].as_array().unwrap().is_empty());
+
+        let summarized = call(
+            &fixture,
+            "save_reading_summary",
+            json!({ "path": path.to_string_lossy(), "start": 0, "end": 12, "summary": "first line" }),
+        );
+        assert_eq!(summarized["result"]["isError"], false);
+        let summarized = payload(&summarized);
+        assert_eq!(summarized["summaries_count"], 1);
+
+        let listed = call(&fixture, "list_reading_checkpoints", json!({}));
+        let listed = payload(&listed);
+        let checkpoints = listed["checkpoints"].as_array().unwrap();
+        assert_eq!(checkpoints.len(), 1);
+        assert_eq!(checkpoints[0]["path"].as_str().unwrap(), path.to_string_lossy());
+        assert_eq!(checkpoints[0]["summaries_count"], 1);
+
+        let got = call(&fixture, "get_reading_checkpoint", json!({ "path": path.to_string_lossy() }));
+        let got = payload(&got);
+        assert_eq!(got["summaries"].as_array().unwrap().len(), 1);
+        assert_eq!(got["summaries"][0]["summary"], "first line");
+
+        unsafe {
+            match prev {
+                Some(value) => std::env::set_var("KENSAKU_DATA_DIR", value),
+                None => std::env::remove_var("KENSAKU_DATA_DIR"),
+            }
+        }
+        let _ = fs::remove_dir_all(&ledger_dir);
     }
 }

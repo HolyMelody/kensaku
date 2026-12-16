@@ -6,6 +6,7 @@
 
 pub mod connect;
 pub mod http;
+pub mod ledger;
 pub mod mcp;
 pub mod symbols;
 

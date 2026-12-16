@@ -129,6 +129,31 @@ set `"mcp_allow_reindex": true` in config (Settings → Agents) and restart the 
 client. The daemon re-checks the setting on every call; without a daemon the
 tool is unavailable.
 
+### Reading ledger
+
+Five tools persist a reading session per indexed file. State lives in
+`<config_dir>/reading_ledger.json` (atomic temp-file + rename), keyed by path.
+Every path-bearing tool runs the same scope and denylist checks as
+`read_snippet`, and only accepts files present in the index.
+
+- `read_document` — `{ path, offset?, max_tokens?, query? }`. Reads a bounded
+  segment at character offsets; `offset` defaults to 0, `max_tokens` is
+  64–2048 (default 256, segment capped at `max_tokens × 4` chars). With a
+  `query`, the segment centers on the first case-insensitive match at or after
+  `offset`. Returns `{ path, offset, next_offset, total_chars, line_start,
+  line_end, page, text, truncated, has_more, token_budget }`. Continue by
+  passing `offset = next_offset`.
+- `save_reading_checkpoint` — `{ path, offset, note? }`. Records the reached
+  offset, an optional note and the total character count; existing summaries
+  are kept. Returns `{ saved, path, offset, updated_at }`.
+- `get_reading_checkpoint` — `{ path }`. Returns `{ found, path, offset,
+  total_chars, note, updated_at, summaries }` (or `{ found: false, path }`).
+- `list_reading_checkpoints` — no arguments. Returns `{ checkpoints: [...] }`,
+  newest first by `updated_at`; each entry carries `summaries_count`.
+- `save_reading_summary` — `{ path, start, end, summary }`. Appends a summary
+  for the `start..end` range (non-empty, ≤ 64 KiB). Returns
+  `{ saved, path, start, end, summaries_count }`.
+
 ---
 
 ## CLI
