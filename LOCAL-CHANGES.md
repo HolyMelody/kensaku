@@ -224,11 +224,30 @@
 - **验证**：`ser4-semantic.log` 8 passed / 0 failed；全量 lib `full-test-final3.log`：631 项，623 passed / 0 failed / 8 ignored，exit=0。
 - **回滚**：`git revert 0664287`。
 
+## LC-20 收尾：模态可访问性、设置页性能卡、登录不抢焦点、ocr 死代码门控——提交 `ba516f8`
+
+- **提交**：`ba516f8`（`ba516f80f849fa0dbd245381d7f21943cb56a9af`）`sampan: LC-20 close-out (modal a11y, settings performance card, tray-only sign-in launch, ocr dead_code gating)`
+- **前端可访问性**：
+  - `src/components/PreviewDialog.tsx`、`DetailsDialog.tsx` 的 `role="dialog"` 补 `aria-modal="true"`（此前只见于 Help/Duplicates/Settings/Setup）。
+  - `SetupModal.tsx` 的 `Shell` 新增必填 `label` prop → `aria-label`：就绪态 `t("done.title")`、索引进度态 `t("indexingMark")`、三步向导按 `folders.title` / `ocr.title` / `mode.title`。
+  - `src/types.ts`：`IndexStats` 补 `metadata_free_bytes?: number`（`commands.rs` 的 `stats_for` 已有该字段，前端此前未声明）；`KensakuConfig` 补 `name_search_threads?: number`；`RuntimeStats` 补 `decode_budget_bytes?: number`（`emptyStats()` 同步）。
+- **设置页「性能与内存」卡**（`SettingsModal.tsx` 通用页新增 `performance` Card）：
+  - 名字检索线程数：`Stepper` 1–8，值 `config.name_search_threads`（缺省按后端默认 `(cores/2).clamp(4,8)` 显示），保存后 `commands.rs` 的 `save_config` 立即 `set_name_search_threads(clamp(1,8))`；
+  - 解码内存预算：只读展示 `get_stats().runtime.decode_budget_bytes`（`commands.rs` runtime 对象新增 `"decode_budget_bytes": crate::util::budget::decode_budget().total()`，默认 512 MiB，由环境变量 `KENSAKU_DECODE_BUDGET_MB` 覆盖、重启生效，说明文案写明）；
+  - 三语 `src/locales/{zh,en,ru}/settings.json` 新增 `performance.{title,nameSearchThreads,nameSearchThreadsDescription,decodeBudget,decodeBudgetDescription,decodeBudgetUnknown}`。
+- **登录自启不抢焦点**（Rust 侧）：
+  - 改前：`tauri.conf.json` 的 `windows` 为空，窗口由 `main_window::create()` 以 `.visible(false)` 建出，`present()` 统一 `show() + unminimize() + set_focus()`；`lib.rs` 的 `open_window_on_start = !is_setup || config.app_mode == "app"`。app 模式下开机自启登录时会 `show()+set_focus()` 抢前台焦点。
+  - 改后：`commands.rs::autostart_handle()` 注册项带 `--autostart` 参数；`lib.rs` 计算 `launched_at_login = args.contains("--autostart")`，`open_window_on_start = !is_setup || (app_mode == "app" && !launched_at_login)`——登录自启只驻留托盘，点托盘 / 快捷键才置前；新增 `commands::refresh_autostart_args()`（release 且已启用时重写一次 Run 项，让旧的无参注册也带上 `--autostart`；`auto-launch::is_enabled` 只查值是否存在，旧项不会误判为关闭）。
+  - 交互路径不变：快捷键 / 托盘 / 二次启动 `show()` 仍 `set_focus()`。
+- **ocr.rs 4 条 dead_code warning**：`runtime_file_name` / `runtime_candidates` 加 `#[cfg(any(feature = "accurate-ocr", test))]`（生产用仅在 `runtime_probe` 的 accurate-ocr 分支，测试 `runtime_is_looked_up_where_each_installer_puts_it` 仍覆盖）；`SELF_TEST_IMAGE` / `SELF_TEST_EXPECTED` 加 `#[cfg(feature = "accurate-ocr")]` 并保留 `pub(crate)`（`ocr_indra::self_test` 在该 feature 下引用）。`kensaku-daemon` bin 的 `socket_path` never used 属上游既有、仅 unix 用，未动。
+- **验证**：`cargo check --tests --no-default-features` EXIT=0，lib 0 warning（`logs2/check-tests2.log`）；全量 lib `logs2/full-test-final4.log`；`tsc --noEmit` EXIT=0（`logs2/tsc3.exit`）；`vitest run --maxWorkers=2` 13 files / 72 tests passed EXIT=0（`logs2/vitest4.log`，依赖 `bun install --frozen-lockfile` 109 包，`node_modules/` 已在 `.gitignore` 未入库）；重编 `EXIT=0 5m26s`。
+- **回滚**：`git revert ba516f8`。
+
 ### 重放顺序（rebase / cherry-pick 链）
 
 上游基线 `2217a30` 之后，WP6 起的收尾提交按此顺序重放：
 
-`361a04f` → `5bcd9de` → `62cd150` → `8bdcdcb` → `0664287`
+`361a04f` → `5bcd9de` → `62cd150` → `8bdcdcb` → `0664287` → `4464b2c` → `ba516f8`
 
 （LC-01..LC-07 为更早的 wp1..wp5 接线提交，已在分支历史内；重放时按本文件顺序逐条 cherry-pick。）
 
