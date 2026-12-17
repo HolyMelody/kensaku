@@ -245,6 +245,17 @@ impl ModelRegistry {
         built
     }
 
+    /// Test hook: puts a registry into the process-wide slot.
+    ///
+    /// Semantic search is off in the fresh default config (WP7), so the global
+    /// registry built from the machine's config has no provider. Tests that
+    /// exercise the semantic tier install an enabled registry here instead of
+    /// depending on whatever config file happens to exist.
+    #[cfg(test)]
+    pub(crate) fn install_for_test(registry: Arc<ModelRegistry>) {
+        *global_slot().write() = Some(registry);
+    }
+
     /// Rebuilds the registry from disk and makes it active.
     ///
     /// Called after the model files are downloaded or deleted, so the change

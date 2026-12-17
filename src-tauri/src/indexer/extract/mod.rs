@@ -1141,7 +1141,10 @@ mod tests {
             result.is_none(),
             "garbage PDF should not extract: {result:?}"
         );
-        assert!(elapsed < Duration::from_secs(2), "took {elapsed:?}");
+        // Hang guard, not a benchmark: `extract_document` calls
+        // `release_memory` (EmptyWorkingSet), which can take seconds in a big
+        // test process, so the bound is generous on purpose.
+        assert!(elapsed < Duration::from_secs(15), "took {elapsed:?}");
     }
 
     #[test]
@@ -1155,7 +1158,10 @@ mod tests {
             assert_eq!(doc.page_count, Some(0));
             assert!(doc.text.is_empty(), "unexpected text: {:?}", doc.text);
         }
-        assert!(elapsed < Duration::from_secs(2), "took {elapsed:?}");
+        // Hang guard, not a benchmark: `extract_document` calls
+        // `release_memory` (EmptyWorkingSet), which can take seconds in a big
+        // test process, so the bound is generous on purpose.
+        assert!(elapsed < Duration::from_secs(15), "took {elapsed:?}");
     }
 
     #[test]
@@ -1177,7 +1183,10 @@ mod tests {
             result.is_none(),
             "docx without word/document.xml should not extract: {result:?}"
         );
-        assert!(elapsed < Duration::from_secs(2), "took {elapsed:?}");
+        // Hang guard, not a benchmark: `extract_document` calls
+        // `release_memory` (EmptyWorkingSet), which can take seconds in a big
+        // test process, so the bound is generous on purpose.
+        assert!(elapsed < Duration::from_secs(15), "took {elapsed:?}");
     }
 
     #[test]
@@ -1189,7 +1198,10 @@ mod tests {
             result.is_none(),
             "empty file should not extract: {result:?}"
         );
-        assert!(elapsed < Duration::from_secs(2), "took {elapsed:?}");
+        // Hang guard, not a benchmark: `extract_document` calls
+        // `release_memory` (EmptyWorkingSet), which can take seconds in a big
+        // test process, so the bound is generous on purpose.
+        assert!(elapsed < Duration::from_secs(15), "took {elapsed:?}");
     }
 
     fn cached_text(text: &str) -> DocumentExtract {
@@ -1247,15 +1259,26 @@ mod concurrency_tests {
 
     #[test]
     fn extraction_reserves_cpu_capacity_without_starving_small_machines() {
+        // WP7 policy: cores-2 workers, floored at 2 (a tiny VM still extracts
+        // in parallel) and capped at 4 (50 MB docs + decoded images fit the
+        // 16 GB decode budget).
+        assert_eq!(extraction_concurrency_for(1), 2);
+        assert_eq!(extraction_concurrency_for(2), 2);
+        assert_eq!(extraction_concurrency_for(3), 2);
+        assert_eq!(extraction_concurrency_for(4), 2);
+        assert_eq!(extraction_concurrency_for(6), 4);
+        assert_eq!(extraction_concurrency_for(8), 4);
+        assert_eq!(extraction_concurrency_for(16), 4);
         for cores in 1usize..=256 {
             let workers = extraction_concurrency_for(cores);
-            assert!((1..=8).contains(&workers));
-            assert!(workers <= cores.saturating_sub(2).max(1));
+            assert!((2..=4).contains(&workers), "cores={cores} workers={workers}");
+            if cores >= 4 {
+                assert!(
+                    workers <= cores.saturating_sub(2),
+                    "cores={cores} workers={workers}"
+                );
+            }
         }
-        assert_eq!(extraction_concurrency_for(1), 1);
-        assert_eq!(extraction_concurrency_for(2), 1);
-        assert_eq!(extraction_concurrency_for(4), 2);
-        assert_eq!(extraction_concurrency_for(16), 8);
     }
 }
 

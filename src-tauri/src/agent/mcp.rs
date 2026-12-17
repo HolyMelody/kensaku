@@ -1736,7 +1736,13 @@ mod tests {
         assert!(payload["index_bytes"].as_u64().unwrap() > 0);
         assert!(payload["as_of"].as_u64().unwrap() > 0);
         assert!(payload["model_id"].is_null());
-        assert!(payload["active_model_id"].as_u64().unwrap() > 0);
+        // Semantic search is off in the fresh default config (WP7), so the
+        // active model id is the disabled registry's; the field must still
+        // mirror the registry rather than a hard-coded number.
+        assert_eq!(
+            payload["active_model_id"].as_u64().unwrap(),
+            crate::embed::ModelRegistry::global().model_id as u64
+        );
         assert!(!payload["model_name"].as_str().unwrap().is_empty());
     }
 

@@ -3076,7 +3076,19 @@ mod tests {
         use crate::embed::Unit;
         use crate::indexer::metadata_db::MetadataDb;
 
-        let model = ModelRegistry::global();
+        // Semantic search is off in the default config (WP7), so the global
+        // registry has no provider; install an enabled static registry for the
+        // test instead of reading the machine's config.
+        let test_config = crate::config::KensakuConfig {
+            semantic_enabled: true,
+            semantic_model: "static".to_string(),
+            ..Default::default()
+        };
+        let model = std::sync::Arc::new(ModelRegistry::from_config_and_dir(
+            &test_config,
+            &std::env::temp_dir().join("kensaku-test-model-empty"),
+        ));
+        ModelRegistry::install_for_test(std::sync::Arc::clone(&model));
         let query_vec = model.embed_to_i8("needle");
 
         // Build a vector with a deliberately small positive cosine (~0.07):
@@ -3169,7 +3181,19 @@ mod tests {
         use crate::embed::Unit;
         use crate::indexer::metadata_db::MetadataDb;
 
-        let model = ModelRegistry::global();
+        // See the note in `semantic_floor_drops_weak_semantic_only_hits`: the
+        // default config now leaves semantic search off, so install an enabled
+        // registry into the process-wide slot.
+        let test_config = crate::config::KensakuConfig {
+            semantic_enabled: true,
+            semantic_model: "static".to_string(),
+            ..Default::default()
+        };
+        let model = std::sync::Arc::new(ModelRegistry::from_config_and_dir(
+            &test_config,
+            &std::env::temp_dir().join("kensaku-test-model-empty"),
+        ));
+        ModelRegistry::install_for_test(std::sync::Arc::clone(&model));
         let query_vec = model.embed_to_i8("needle");
 
         let mut units = UnitStore::new(model.dim);
