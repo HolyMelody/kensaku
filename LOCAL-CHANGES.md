@@ -110,17 +110,18 @@
 
 ## LC-08 索引范围与数据目录（WP6）
 
-- **提交**：见下方「WP6–WP9 合并提交」
+- **提交**：`361a04fdd6d97f48e9ed456af2568d32faed43f3`（`361a04f`，WP6–WP9 + CLI manifest + 账本默认值合并提交）
 - **目的**：默认不要整盘扫，也不要把索引默认堆在快满的系统盘；首次启动时按磁盘余量把数据目录引到空间更大的盘。
 - **文件**：
   - `src-tauri/src/util/disk.rs`（新增）：`free_bytes`（Windows `GetDiskFreeSpaceExW`/`A`，unix `statvfs`）、`candidate_volumes`、`MIN_SYSTEM_FREE_BYTES = 10 GiB`、纯函数 `preferred_data_dir`，含 5 个单测。
   - `src-tauri/src/util/mod.rs`：注册 `disk`。
   - `src-tauri/src/config.rs`：默认排除表补 Windows/Program Files/ProgramData/`$Recycle.Bin`/System Volume Information/Recovery/PerfLogs/WinSxS/Installer/Package Cache/CrashDumps/INetCache/Temporary Internet Files 与 `.nuget/.conda/.terraform/.angular/.parcel-cache/.dart_tool`；`config_dir()` 在「首次新建且系统盘可用 < 10 GiB」时改用 `<最大非系统卷>\KensakuData`，已有数据目录不动只 `warn_if_data_drive_is_tight`（< 2 GiB 告警）；`CURRENT_CONFIG_VERSION` 8 → 9，并有 v9 一次性迁移。
 - **验证**：`cargo test --lib util::disk` 5 条全绿；`kensaku-cli state --json` 的 `index_bytes` 等字段。
-- **回滚**：`git revert <WP6–9 提交>`。
+- **回滚**：`git revert 361a04f`。
 
 ## LC-09 资源档位（WP7）
 
+- **提交**：`361a04f`（同上）
 - **目的**：16 GB 常驻机器上默认低占用。
 - **文件**：
   - `src-tauri/src/util/budget.rs`：`DEFAULT_DECODE_BUDGET_BYTES` 768 → 512 MiB（对应测试改名 `decode_budget_is_512_mibibytes`）。
@@ -131,6 +132,7 @@
 
 ## LC-10 AI 入口适配（WP8）
 
+- **提交**：`361a04f`（同上）
 - **文件**：
   - `src-tauri/src/config.rs`：新增 `agent_scoped_roots`（默认 home），v9 迁移为空 scope 补 home。
   - `src-tauri/src/cli.rs`：新增 `kensaku-cli index [--json] [--timeout SECONDS]`——无窗口、无 daemon 的一次性索引子命令（`IndexerManager::new(config)` + `state_json()`；完成判定 `is_indexing=false`、非提取中且 `content_indexed` 连续两次不变；默认 1800 s 超时）；USAGE 同步。
@@ -138,6 +140,7 @@
 
 ## LC-11 体积健康检查（WP9）
 
+- **提交**：`361a04f`（同上）
 - **文件**：
   - `src-tauri/src/indexer/metadata_db.rs`：`MetadataDb::bloat_free_bytes()`（`PRAGMA page_size × freelist_count`，`try_lock` 拿不到锁返回 0，不阻塞状态查询）。
   - `src-tauri/src/maintenance.rs`：`IndexHealth` + `assess_index_health()`；阈值 `VACUUM_FREE_BYTES = 64 MiB`、`HEALTH_MIN_FILES = 500`、`REBUILD_BYTES_PER_FILE = 512 KiB`，返回 `ok | vacuum | rebuild` 和一句带数字的建议。
@@ -150,7 +153,8 @@
 - **现象**：新 `kensaku-cli.exe` 一起动就 `0xC0000139 STATUS_ENTRYPOINT_NOT_FOUND`；旧版 `--help` 能过。`dumpbin /imports` 对比发现新版引入了 `user32/gdi32/dwmapi/comctl32`（旧 cli 是纯控制台），`TaskDialogIndirect` 只在 comctl32 v6 里有，而 `kensaku-cli` 这个独立 crate 的 exe 没有 manifest（`embed_resource::compile_for_everything` 只在 `src-tauri` crate 内广播，资源不跨 crate 传递），于是加载到 System32 的 comctl32 v5 直接失败。
 - **修复**：新增 `cli/build.rs`（对 `src-tauri/app.manifest.rc` 调 `embed_resource::compile_for_everything(...).manifest_required()`）与 `cli/Cargo.toml` 的 `[build-dependencies] embed-resource = "3"`。
 - **验证**：重编后 `kensaku-cli.exe --help` 退出码 0；`dumpbin /dependents` 仍无 onnxruntime 依赖。
-- **回滚**：`git revert <构建修复提交>`。
+- **提交**：`361a04f`（同上：`cli/build.rs` + `cli/Cargo.toml` 的 `[build-dependencies] embed-resource`）
+- **回滚**：`git revert 361a04f`。
 
 ## LC-13 阅读账本版本号默认值修复
 
@@ -158,7 +162,75 @@
 - **原因**：`agent/ledger.rs::load()` 文件不存在时返回 `LedgerFile::default()`（derive 出来的 `version: 0`），随后的 `save()` 把 0 写回文件。
 - **修复**：手写 `impl Default for LedgerFile` 写入 `LEDGER_VERSION`（1）。
 - **验证**：冒烟重跑 `mcp.reading_ledger_roundtrip` 通过（`version:1`）。
-- **回滚**：`git revert <同一提交或单独提交>`。
+- **提交**：`361a04f`（同上：`src-tauri/src/agent/ledger.rs` 的 `impl Default for LedgerFile`）
+- **回滚**：`git revert 361a04f`。
+
+## LC-14 数据目录导向修复（WP6 回归）——提交 `5bcd9de`
+
+- **现象**：单元测试日志出现 `[Kensaku] system drive is short on space; placing data in C:\KensakuData instead of C:\Users\public\AppData\Roaming\kensaku`，而此时 C: 实际剩 68.7 GB、D: 52.2 GB、E: 44.5 GB。
+- **三个原因**：
+  1. `config_dir()` 对「尚未创建」的新目录调 `free_bytes`，`GetDiskFreeSpaceExW` 对不存在路径失败返回 `None`，被 `preferred_data_dir` 当作「空间不足」；
+  2. `preferred_data_dir` 用 `platform_default.components().next()` 取系统卷，得到的是 `C:`（Prefix）而不是候选卷里的 `C:\`，比较永不相等 ⇒ 系统盘未被排除，还因余量最大被选中；
+  3. 单测 `an_unknown_system_free_value_does_not_move_anything` 名字说「不移动」，断言却是 `Some(D:\)`，与函数文档（unknown ⇒ 回退平台默认）相反。
+- **修复**：`util/disk.rs` 新增 `free_bytes_near`（向上找最近的已存在祖先再探测）与 `volume_root_of`（Windows 把 `C:` 还原成 `C:\`），过滤条件改 `!root.starts_with(&system_root)`；`platform_free == None` 直接返回 `None`；`config.rs::config_dir()` 改用 `free_bytes_near`。单测：断言改 `None`，新增 `the_system_volume_is_never_chosen_even_when_it_is_the_roomiest`、`free_bytes_near_resolves_a_directory_that_does_not_exist_yet`（util::disk 5 → 7 条）。
+- **验证**：`cargo test --no-default-features --lib util::disk` → 7 passed, 0 failed。
+- **回滚**：`git revert 5bcd9de`。
+
+## LC-15 预算等待单测去时序化——提交 `5bcd9de`
+
+- **现象**：`util::budget::tests::a_waiter_proceeds_once_space_is_released` 在满载机器上失败 `waiter did not block`（`budget.rs:262`）。
+- **原因**：测试用「主线程 sleep 30 ms 后 drop，再断言 waiter 的等待 ≥ 20 ms」，waiter 线程若在 30 ms 内没被调度到 `acquire`，等待时间≈0，断言假失败；实现本身没有锁竞争问题。
+- **修复**：改为 mpsc 握手——waiter 先发「即将 acquire」，主线程收信后 sleep 50 ms 断言「还没拿到许可」（`try_recv` 为空），drop 后要求 5 s 内收到许可。不再依赖线程调度时序。
+- **验证**：`cargo test --no-default-features --lib util::budget::tests::a_waiter_proceeds_once_space_is_released -- --exact` 通过。
+- **回滚**：`git revert 5bcd9de`。
+
+## LC-16 config 默认值断言随 v9 更新——提交 `5bcd9de`
+
+- `v6_moves_old_defaults_and_keeps_user_choices`、`fresh_defaults_are_the_1_0_10_defaults` 里 `content_max_file_size_mb` 断言 100 → 50（v9 资源档位新默认）；`v8_migration_turns_auto_updates_off_for_old_configs` 断言 `config_version == 8` → `CURRENT_CONFIG_VERSION`（现在 9）。`config::tests::` 28 passed。
+- **回滚**：`git revert 5bcd9de`。
+
+## LC-17 `get_stats` 健康字段与 UI（HIG 打磨）——提交 `62cd150`
+
+- **`src-tauri/src/commands.rs`**：`stats_for()` 的 `index` 对象新增 `metadata_free_bytes`、`health`、`health_advice`（调用 `maintenance::assess_index_health`），让桌面端设置页能显示与 `kensaku-cli state --json` / MCP `index_state` 同一套健康结论。
+- **前端**（`src/App.tsx`、`src/App.css`、`src/types.ts`、`src/components/*`、三语 `locales/*`、`docs/DESIGN-UI.md`）：
+  - `Ctrl/Cmd+K` 聚焦搜索框；`↑↓ / Enter / Esc` 既有行为经核对未改。
+  - WCAG AA 对比度 token：浅色 `--fg-subtle` `#a1a1a6`→`#6c6c71`（2.49→5.05:1），深色 `--fg-subtle` `#636366`→`#838388`（3.29→5.22:1），浅色 `--success` `#248a3d`→`#1f7a36`（4.25→5.22:1），均由 `design/apple-design-skill/scripts/contrast.mjs` 实算。
+  - 搜索错误面板（警告图标 + 文案 + 重试按钮，重试递增 nonce 重新检索），不再只 `console.error`。
+  - `role="dialog"` / `aria-modal` / `aria-label`（HelpDialog、DuplicatesModal、SetupModal）、图标按钮 `aria-label`、`/` `@` 弹层 `listbox/option/aria-selected`、toast `role=status aria-live=polite`。
+  - 设置页统计区：`health` 字段存在时渲染 `ok | vacuum | rebuild` 状态行，优先显示后端 `health_advice`。
+  - 三语（zh/en/ru）同步新增 `errors.searchFailed`、`help.keys.focusSearch`、`settings.health.{vacuum,rebuild}`；未改 i18n key 结构、未加依赖。
+- **验证**：`contrast.mjs` 实测（见 `kensaku-notes/ui-review.md`）；`npx tsc --noEmit` / `npx vitest run` NOT RUN（仓库无 `node_modules`，按约束不装依赖）。
+- **回滚**：`git revert 62cd150`。
+
+## LC-18 watcher 启动空窗修复——提交 `8bdcdcb`
+
+- **提交**：`8bdcdcb` `sampan: reconcile once after watcher registration to close the crawl-to-watch gap`
+- **现象**：`smoke_kensaku.py` 的 realtime 检查轮换失败：11:22 构建 `realtime.modify_content` 90 s 超时；16:30 构建 `realtime.add_content` / `realtime.add_pinyin` 90 s 超时，而 `modify`/`delete` 同一轮正常。
+- **原因**：`indexer/mod.rs:1708` 在**初始 crawl 全部完成之后**才 `start_file_watcher`。crawl 走完目录到 watcher 注册完成之间存在一段空窗：期间创建/修改的文件既不进 crawl 的结果，也不会产生任何事件，永久漏索引。16:30 轮 `daemon-run2.log` 证实 crawl 只扫到 9 个文件（没有 `新增-实时文件.txt`），随后才打印 `Watching ...`——create 事件已丢失。
+- **修复**：`src-tauri/src/indexer/watcher.rs` 在 `watcher_ok.store(registered > 0)` 之后立刻 `spawn_rescan(...)` 跑一次 `rescan_watched_dirs`（只对 metadata 有差异的路径 `handle_file_upsert`，未变化条目只读目录列表；顺带清理空窗期被删的文件）。
+- **冒烟脚本**：`smoke_kensaku.py` 的 realtime 阶段改为 `wait_watching(dlog, 180)` 等 daemon 日志出现 `Watching ` 再写文件（原来固定 `sleep(4.0)`）。
+- **验证**：16:47 构建重跑 `smoke_kensaku.py`（`smoke-stdout-5.txt`），18/18 passed、`SMOKE_EXIT=0`；watcher 注册 5.3 s；realtime 四路：add 2.3 s / pinyin 0.4 s / modify 4.8 s / delete 0.5 s。
+- **回滚**：`git revert 8bdcdcb`。
+
+## LC-19 测试层修复——提交 `0664287`
+
+- **提交**：`0664287`（`06642872f1e2e29754bad0eeb3597a0f38a407cf`）`sampan: LC-19 test fixes (semantic tests install enabled registry, extract concurrency expectations, index_state active_model_id, hang-guard bound)`
+- **目的**：全量 lib 收口前修复 6 条失败用例——语义测试未安装开启的 static registry、CPU 容量断言与 `clamp(2,4)` 不符、4 条 extract「不挂死」阈值在大进程里超时、`active_model_id` 断言口径错误。
+- **文件**：
+  - `src-tauri/src/embed/model.rs`：新增 `#[cfg(test)] ModelRegistry::install_for_test`，供语义测试安装开启的 static registry。
+  - `src-tauri/src/search/mod.rs`：两个语义测试（`semantic_floor_drops_weak_semantic_only_hits`、`semantic_search_respects_semantic_enabled_and_model_id`）改用开启的 static registry 并调用 `install_for_test`。
+  - `src-tauri/src/indexer/extract/mod.rs`：`extraction_reserves_cpu_capacity_without_starving_small_machines` 断言随 `clamp(2,4)` 更新；4 条「不挂死」extract 测试阈值 2 s → 15 s（`extract_document` 每次 `release_memory` / `EmptyWorkingSet`，大进程里秒级返回）。
+  - `src-tauri/src/agent/mcp.rs`：`index_state_tool_reports_counts` 的 `active_model_id` 断言改为等于 registry 的 `model_id`（WP7 默认 semantic 关时为 0）。
+- **验证**：`ser4-semantic.log` 8 passed / 0 failed；全量 lib `full-test-final3.log`：631 项，623 passed / 0 failed / 8 ignored，exit=0。
+- **回滚**：`git revert 0664287`。
+
+### 重放顺序（rebase / cherry-pick 链）
+
+上游基线 `2217a30` 之后，WP6 起的收尾提交按此顺序重放：
+
+`361a04f` → `5bcd9de` → `62cd150` → `8bdcdcb` → `0664287`
+
+（LC-01..LC-07 为更早的 wp1..wp5 接线提交，已在分支历史内；重放时按本文件顺序逐条 cherry-pick。）
 
 ---
 
