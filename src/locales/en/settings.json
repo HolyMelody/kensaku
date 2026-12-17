@@ -389,6 +389,10 @@
     "lastReconcile": "Last reconcile",
     "lastReconcileDescription": "How fresh the index is, right now.",
     "secondsAgo": "{{seconds}} s ago",
+    "health": {
+      "vacuum": "The index has accumulated free pages; a vacuum reclaims the space.",
+      "rebuild": "The index looks bloated; a rebuild restores search speed."
+    },
     "ingestion": "Ingestion",
     "verifying": "verifying",
     "idle": "idle",

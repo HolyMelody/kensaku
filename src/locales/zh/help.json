@@ -4,6 +4,7 @@
   "filters": "筛选",
   "keys": {
     "showHide": "显示或隐藏窗口（启动器模式）",
+    "focusSearch": "聚焦搜索框",
     "moveResults": "进入结果列表并在其中移动",
     "moveRow": "进入结果后，在同一行内移动",
     "previewResults": "进入结果后预览",

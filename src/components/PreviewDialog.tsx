@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useTranslation } from "react-i18next";
+import { X } from "lucide-react";
 import { TypeTile } from "./TypeTile";
 import { displayParent } from "../lib/format";
 import { isThumbImage } from "../lib/thumbnails";
@@ -93,9 +94,19 @@ export function PreviewDialog({
             <p className="t-lead truncate font-medium text-fg">{result.filename}</p>
             <p className="truncate text-[12px] text-subtle">{displayParent(result.path)}</p>
           </div>
-          <button type="button" onClick={onOpen} className="btn btn-primary h-8 shrink-0 px-4">
-            {t("preview.open")}
-          </button>
+          <div className="flex shrink-0 items-center gap-2">
+            <button type="button" onClick={onOpen} className="btn btn-primary h-8 px-4">
+              {t("preview.open")}
+            </button>
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label={t("preview.close")}
+              className="btn btn-ghost btn-icon h-8 w-8"
+            >
+              <X className="h-4 w-4" strokeWidth={1.75} />
+            </button>
+          </div>
         </div>
         <div className="mx-3 flex min-h-[340px] flex-1 items-center justify-center overflow-auto rounded-panel bg-accent-soft p-6 shadow-[inset_0_0_0_1px_var(--border)]">
           {src ? (

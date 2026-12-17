@@ -1,5 +1,6 @@
 {
   "copyPath": "无法复制路径",
   "saveSettings": "保存设置失败：{{error}}",
+  "searchFailed": "搜索出了点问题：{{error}}",
   "unknown": "未知错误"
 }

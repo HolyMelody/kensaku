@@ -389,6 +389,10 @@
     "lastReconcile": "上次同步",
     "lastReconcileDescription": "索引当前的新鲜程度。",
     "secondsAgo": "{{seconds}} 秒前",
+    "health": {
+      "vacuum": "索引碎片偏多，可执行一次整理（VACUUM）回收空间。",
+      "rebuild": "索引明显臃肿，建议重建一次以恢复检索速度。"
+    },
     "ingestion": "数据摄入",
     "verifying": "正在校验",
     "idle": "空闲",

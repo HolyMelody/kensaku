@@ -83,6 +83,7 @@ export function SearchBar({
           <button
             type="button"
             title={t("clearInput")}
+            aria-label={t("clearInput")}
             onClick={() => {
               setQuery("");
               inputRef.current?.focus();

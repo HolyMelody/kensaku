@@ -4,6 +4,7 @@ import { X } from "lucide-react";
 
 const KEYS = [
   { combo: "Alt+Space", key: "showHide" },
+  { combo: "⌘/Ctrl+K", key: "focusSearch" },
   { combo: "↑ ↓", key: "moveResults" },
   { combo: "← →", key: "moveRow" },
   { combo: "Space", key: "previewResults" },
@@ -37,6 +38,7 @@ const FILTERS = [
 
 export function HelpDialog({ onClose }: { onClose: () => void }) {
   const { t } = useTranslation("help");
+  const { t: tc } = useTranslation("common");
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape" || e.key === "?") {
@@ -50,12 +52,18 @@ export function HelpDialog({ onClose }: { onClose: () => void }) {
 
   return (
     <div className="fade-in fixed inset-0 z-50 flex items-center justify-center bg-scrim p-6 backdrop-blur-[6px]">
-      <div className="elevated overlay-in max-h-[80vh] w-full max-w-2xl overflow-y-auto rounded-sheet p-6">
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={t("title")}
+        className="elevated overlay-in max-h-[80vh] w-full max-w-2xl overflow-y-auto rounded-sheet p-6"
+      >
         <div className="flex items-center justify-between pb-3">
           <h2 className="t-title text-fg">{t("title")}</h2>
           <button
             type="button"
             onClick={onClose}
+            aria-label={tc("actions.close")}
             className="btn btn-ghost btn-icon h-8 !rounded-full"
           >
             <X className="h-4 w-4" />

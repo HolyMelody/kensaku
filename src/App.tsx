@@ -117,6 +117,8 @@ function App() {
   const [facets, setFacets] = useState<Facets | undefined>(undefined);
   const [home, setHome] = useState<HomeData | null>(null);
   const [loadingMore, setLoadingMore] = useState(false);
+  const [searchError, setSearchError] = useState<string | null>(null);
+  const [searchNonce, setSearchNonce] = useState(0);
   const [saveOpen, setSaveOpen] = useState(false);
   const [saveName, setSaveName] = useState("");
   const [facetInclude, setFacetInclude] = useState<Set<string>>(new Set());
@@ -369,6 +371,7 @@ function App() {
     const trimmed = query.trim();
     if (trimmed === "") {
       resultsQueryRef.current = "";
+      setSearchError(null);
       setResults([]);
       setActiveFilters([]);
       setHints([]);
@@ -395,6 +398,7 @@ function App() {
       try {
         const res = await invoke<SearchResponse>("search", { query: query.trim(), sort });
         if (seq >= currentSeqRef.current) {
+          setSearchError(null);
           // Seed rows with snippets already fetched for these paths so a
           // repeated path never flashes snippet-less. Existing snippets are
           // never cleared mid-flight — old rows keep theirs until these
@@ -437,11 +441,14 @@ function App() {
         }
       } catch (err) {
         console.error("Search error:", err);
+        if (seq >= currentSeqRef.current) {
+          setSearchError(err instanceof Error ? err.message : String(err));
+        }
       }
     }, 40);
 
     return () => clearTimeout(timer);
-  }, [query, sort, isSetupComplete, loadHome]);
+  }, [query, sort, isSetupComplete, loadHome, searchNonce]);
 
   // Fetch snippets only for rows that are actually visible (or the first 20
   // when IntersectionObserver is unavailable). Results are patched by path
@@ -990,6 +997,13 @@ function App() {
         return;
       }
 
+      // Ctrl/Cmd+K focuses the search box from anywhere in the main window.
+      if ((e.key === "k" || e.key === "K") && (e.ctrlKey || e.metaKey)) {
+        e.preventDefault();
+        inputRef.current?.focus();
+        return;
+      }
+
       if (e.key === "," && (e.ctrlKey || e.metaKey)) {
         e.preventDefault();
         openSettings();
@@ -1372,6 +1386,7 @@ function App() {
                   <button
                     type="button"
                     title={t("settingsTitle")}
+                    aria-label={t("settingsTitle")}
                     onClick={() => openSettings()}
                     className="btn btn-ghost btn-icon h-9 w-9"
                   >
@@ -1566,6 +1581,23 @@ function App() {
                         )
                       }
                     />
+                  ) : hasQuery && searchError ? (
+                    <div className="flex h-full flex-col items-center justify-center gap-3 px-6 select-none">
+                      <TriangleAlert className="h-5 w-5 text-warning" strokeWidth={1.75} />
+                      <p className="t-meta max-w-md text-center text-muted">
+                        {te("searchFailed", { error: searchError })}
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSearchError(null);
+                          setSearchNonce((n) => n + 1);
+                        }}
+                        className="btn btn-secondary h-8"
+                      >
+                        {tc("actions.retry")}
+                      </button>
+                    </div>
                   ) : hasQuery ? (noResults ? (
                     <div className="flex h-full flex-col items-start justify-end gap-4 px-4 pb-8 select-none">
                       <p className="t-moment rise-in max-w-lg text-muted">
@@ -1614,7 +1646,11 @@ function App() {
              </div>
 
               {toast && (
-                <div className="pointer-events-none absolute inset-x-0 bottom-12 z-[90] flex justify-center">
+                <div
+                  role="status"
+                  aria-live="polite"
+                  className="pointer-events-none absolute inset-x-0 bottom-12 z-[90] flex justify-center"
+                >
                   <span className="elevated overlay-in !rounded-full px-4 py-2 text-[13px] font-medium text-fg">{toast}</span>
                 </div>
               )}

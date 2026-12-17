@@ -4,6 +4,7 @@
   "filters": "Filters",
   "keys": {
     "showHide": "show or hide the window (launcher mode)",
+    "focusSearch": "focus the search box",
     "moveResults": "move into and through results",
     "moveRow": "move within a row, once you're in the results",
     "previewResults": "preview, once you're in the results",

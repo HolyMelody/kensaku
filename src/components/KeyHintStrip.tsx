@@ -94,6 +94,7 @@ export const KeyHintStrip: React.FC<{
             type="button"
             onClick={onDoctor}
             title={issues ? t("health.issue", { count: issues }) : t("health.ok")}
+            aria-label={issues ? t("health.issue", { count: issues }) : t("health.ok")}
             className={`flex items-center gap-1 rounded-full px-1.5 py-0.5 transition-colors hover:bg-surface-2 ${issues ? "text-warning" : "text-subtle"}`}
           >
             <Stethoscope className="h-3.5 w-3.5" />

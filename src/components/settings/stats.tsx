@@ -147,6 +147,25 @@ export function StatsForNerds() {
           <StatNumber value={formatComma(i.content_docs)} caption={t("stats.contentDocs")} />
           <StatNumber value={formatComma(i.semantic_units)} caption={t("stats.semanticUnits")} />
         </div>
+        {i.health && (
+          <div
+            role="status"
+            className={`flex items-start gap-2 px-4 pb-3 text-[12px] ${
+              i.health === "ok" ? "text-muted" : i.health === "vacuum" ? "text-warning" : "text-danger"
+            }`}
+          >
+            <span
+              className={`mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full ${
+                i.health === "ok" ? "bg-success" : i.health === "vacuum" ? "bg-warning" : "bg-danger"
+              }`}
+            />
+            <p className="min-w-0">
+              {i.health === "ok"
+                ? tCommon("health.ok")
+                : i.health_advice || t(`stats.health.${i.health}`)}
+            </p>
+          </div>
+        )}
         <div className="border-t border-line">
           <Field label={t("stats.tantivy")} description={t("stats.tantivyDescription")}>
             <span className="font-mono text-[11px] text-fg">{formatBytes(i.tantivy_bytes)}</span>

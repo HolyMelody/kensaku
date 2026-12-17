@@ -199,6 +199,7 @@ export function Settings({ onClose, initialSection, onConfigSaved }: SettingsPro
         <button
           type="button"
           title={t("close")}
+          aria-label={t("close")}
           onClick={onClose}
           className="btn btn-ghost btn-icon absolute right-4 top-4 z-20 h-8 !rounded-full"
         >

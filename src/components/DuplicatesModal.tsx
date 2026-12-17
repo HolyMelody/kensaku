@@ -69,7 +69,12 @@ export function DuplicatesModal({ onClose }: { onClose: () => void }) {
   };
 
   return (
-    <div className="absolute inset-0 z-50 flex flex-col bg-bg">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label={t("duplicates.title")}
+      className="absolute inset-0 z-50 flex flex-col bg-bg"
+    >
       <header className="flex h-14 shrink-0 items-center justify-between border-b border-line px-5">
         <div>
           <h1 className="text-[15px] font-semibold tracking-tight text-fg">{t("duplicates.title")}</h1>
@@ -78,6 +83,7 @@ export function DuplicatesModal({ onClose }: { onClose: () => void }) {
         <button
           type="button"
           onClick={onClose}
+          aria-label={t("duplicates.close")}
           className="flex h-8 w-8 items-center justify-center rounded-control text-muted transition-colors hover:bg-accent-soft hover:text-fg"
           title={t("duplicates.close")}
         >
@@ -131,6 +137,7 @@ export function DuplicatesModal({ onClose }: { onClose: () => void }) {
                         <button
                           type="button"
                           title={t("duplicates.copyPath")}
+                          aria-label={t("duplicates.copyPath")}
                           onClick={() => copy(p)}
                           className="flex h-6 w-6 items-center justify-center rounded text-subtle transition-colors hover:bg-accent-soft hover:text-fg"
                         >
@@ -139,6 +146,7 @@ export function DuplicatesModal({ onClose }: { onClose: () => void }) {
                         <button
                           type="button"
                           title={t("duplicates.reveal")}
+                          aria-label={t("duplicates.reveal")}
                           onClick={() => reveal(p)}
                           className="flex h-6 w-6 items-center justify-center rounded text-subtle transition-colors hover:bg-accent-soft hover:text-fg"
                         >

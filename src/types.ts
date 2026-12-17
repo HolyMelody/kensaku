@@ -325,6 +325,10 @@ export interface IndexStats {
   tantivy_bytes: number;
   vector_bytes: number;
   last_reconcile_secs_ago: number | null;
+  /** Size verdict from the index state probe: ok | vacuum | rebuild. */
+  health?: "ok" | "vacuum" | "rebuild";
+  /** One-sentence advice attached to a non-ok verdict. */
+  health_advice?: string;
 }
 
 export type IngestPhase =
