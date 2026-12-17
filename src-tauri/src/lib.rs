@@ -424,7 +424,13 @@ pub fn run() {
     let is_setup = config.is_setup_complete;
     // Desktop-app mode launches with its window visible; launcher mode starts
     // in the tray. Pending first-run setup always needs UI.
-    let open_window_on_start = !is_setup || config.app_mode == "app";
+    //
+    // A sign-in launch (autostart entry passes `--autostart`) never raises the
+    // window, even in app mode: `show()` calls `set_focus()`, and at login that
+    // would pull foreground focus away from whatever the user is doing. The
+    // tray icon is right there; clicking it shows and focuses the window.
+    let launched_at_login = std::env::args().any(|a| a == "--autostart");
+    let open_window_on_start = !is_setup || (config.app_mode == "app" && !launched_at_login);
 
     let (indexer_manager, daemon_client) = if daemon_available {
         (
@@ -673,6 +679,9 @@ pub fn run() {
             // A dev session may have registered the debug binary for
             // sign-in; that would open a console at every login.
             commands::self_heal_autostart();
+            // Older autostart entries lack `--autostart`; rewrite them so the
+            // next sign-in launch stays in the tray instead of taking focus.
+            commands::refresh_autostart_args();
 
             Ok(())
         })

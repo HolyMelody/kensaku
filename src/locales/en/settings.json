@@ -94,6 +94,14 @@
     "startAtLoginUnavailable": "Unavailable on this system",
     "loginError": "Could not update login item: {{error}}"
   },
+  "performance": {
+    "title": "Performance & memory",
+    "nameSearchThreads": "Name search threads",
+    "nameSearchThreadsDescription": "Worker threads in the dedicated pool for fuzzy file-name matching, 1–8. Applies as soon as you save.",
+    "decodeBudget": "Decode memory budget",
+    "decodeBudgetDescription": "Ceiling on memory held by images being decoded at once; further decodes wait for room. 512 MiB by default. To change it, set KENSAKU_DECODE_BUDGET_MB (in MiB) before launch and restart.",
+    "decodeBudgetUnknown": "Reading…"
+  },
   "folders": {
     "title": "Watched directories",
     "empty": "Nothing watched yet.",

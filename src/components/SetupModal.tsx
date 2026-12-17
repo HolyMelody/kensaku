@@ -461,7 +461,7 @@ export function SetupModal({ onSetupCompleted }: { onSetupCompleted: () => void 
     const files = scanStatus?.files_indexed ?? 0;
     const content = scanStatus?.content_indexed ?? 0;
     return (
-      <Shell mark={t("readyMark")} trailing={<>{themeButton}{minimizeButton}</>} brand={<BrandMoment word="見つけた" gloss={t("brand.found")} />}>
+      <Shell label={t("done.title")} mark={t("readyMark")} trailing={<>{themeButton}{minimizeButton}</>} brand={<BrandMoment word="見つけた" gloss={t("brand.found")} />}>
         <div className="flex flex-1 flex-col justify-center gap-10">
           <div className="space-y-3">
             <h1 className="t-title rise-in text-fg">{t("done.title")}</h1>
@@ -519,7 +519,7 @@ export function SetupModal({ onSetupCompleted }: { onSetupCompleted: () => void 
     const phaseKey = PHASE_KEYS[phase as keyof typeof PHASE_KEYS];
 
     return (
-      <Shell mark={t("indexingMark")} trailing={<>{themeButton}{minimizeButton}</>} brand={<BrandMoment word="検索" gloss={t("brand.search")} busy />}>
+      <Shell label={t("indexingMark")} mark={t("indexingMark")} trailing={<>{themeButton}{minimizeButton}</>} brand={<BrandMoment word="検索" gloss={t("brand.search")} busy />}>
         <div className="flex flex-1 flex-col justify-center gap-8">
           <div className="space-y-2">
             <p className="t-meta text-subtle">
@@ -589,6 +589,7 @@ export function SetupModal({ onSetupCompleted }: { onSetupCompleted: () => void 
 
   return (
     <Shell
+      label={step === 0 ? t("folders.title") : step === 1 ? t("ocr.title") : t("mode.title")}
       mark={`0${step + 1} / 03`}
       trailing={<>{themeButton}{minimizeButton}</>}
       brand={<BrandMoment word="検索" gloss={t("brand.search")} />}
@@ -927,11 +928,13 @@ export function SetupModal({ onSetupCompleted }: { onSetupCompleted: () => void 
 /* ---------------- layout pieces ---------------- */
 
 function Shell({
+  label,
   brand,
   mark,
   trailing,
   children,
 }: {
+  label: string;
   brand: React.ReactNode;
   mark: string;
   trailing?: React.ReactNode;
@@ -941,6 +944,7 @@ function Shell({
     <div
       role="dialog"
       aria-modal="true"
+      aria-label={label}
       className="absolute inset-0 z-50 flex bg-bg"
     >
       <aside data-tauri-drag-region className="relative z-10 hidden w-[40%] min-w-[300px] flex-col justify-between p-8 md:flex">

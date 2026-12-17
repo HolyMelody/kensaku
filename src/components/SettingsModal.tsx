@@ -312,6 +312,14 @@ function SectionShell({ section, children }: { section: SectionId; children: Rea
 /* General                                                           */
 /* ---------------------------------------------------------------- */
 
+/** Mirrors the backend default: half the cores, clamped to 4..8. */
+function defaultNameSearchThreads(): number {
+  const cores = typeof navigator !== "undefined" && navigator.hardwareConcurrency
+    ? navigator.hardwareConcurrency
+    : 8;
+  return Math.min(8, Math.max(4, Math.floor(cores / 2)));
+}
+
 function GeneralSection({
   config,
   setConfig,
@@ -321,6 +329,7 @@ function GeneralSection({
 }) {
   const { t } = useTranslation("settings");
   const { t: te } = useTranslation("errors");
+  const { stats } = useStats(null);
   const { theme, setTheme } = useTheme();
   const { language, setLanguage, supportedLanguages } = useLanguage();
   const [capturing, setCapturing] = useState(false);
@@ -525,6 +534,31 @@ function GeneralSection({
             {t("invocation.loginError", { error: autostartError })}
           </p>
         )}
+      </Card>
+
+      <Card title={t("performance.title")}>
+        <Field
+          label={t("performance.nameSearchThreads")}
+          description={t("performance.nameSearchThreadsDescription")}
+        >
+          <Stepper
+            value={config.name_search_threads ?? defaultNameSearchThreads()}
+            min={1}
+            max={8}
+            step={1}
+            onChange={(v) => setConfig((c) => (c ? { ...c, name_search_threads: v } : c))}
+          />
+        </Field>
+        <Field
+          label={t("performance.decodeBudget")}
+          description={t("performance.decodeBudgetDescription")}
+        >
+          <span className="shrink-0 font-mono text-[11px] text-fg">
+            {stats.runtime.decode_budget_bytes
+              ? formatBytes(stats.runtime.decode_budget_bytes)
+              : t("performance.decodeBudgetUnknown")}
+          </span>
+        </Field>
       </Card>
     </>
   );

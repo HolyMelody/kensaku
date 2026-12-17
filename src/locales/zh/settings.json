@@ -94,6 +94,14 @@
     "startAtLoginUnavailable": "此系统不支持",
     "loginError": "无法更新登录项：{{error}}"
   },
+  "performance": {
+    "title": "性能与内存",
+    "nameSearchThreads": "名字检索线程数",
+    "nameSearchThreadsDescription": "文件名模糊匹配专用线程池的工作线程数，范围 1–8。保存后立即生效。",
+    "decodeBudget": "解码内存预算",
+    "decodeBudgetDescription": "同时解码的图片可占用的内存上限，超出时新解码排队等待。默认 512 MiB；如需调整，请在启动前设置环境变量 KENSAKU_DECODE_BUDGET_MB（单位 MiB），重启后生效。",
+    "decodeBudgetUnknown": "读取中…"
+  },
   "folders": {
     "title": "监视的目录",
     "empty": "尚未监视任何目录。",

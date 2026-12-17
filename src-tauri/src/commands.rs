@@ -518,6 +518,7 @@ pub fn stats_for(indexer: &crate::indexer::IndexerManager) -> Result<serde_json:
             "semantic_provider": crate::embed::ModelRegistry::global().provider_name(),
             "semantic_dim": crate::embed::ModelRegistry::global().dim,
             "semantic_fallback_reason": crate::embed::ModelRegistry::global().fallback_reason.clone(),
+            "decode_budget_bytes": crate::util::budget::decode_budget().total(),
         },
     }))
 }
@@ -1765,7 +1766,12 @@ fn autostart_handle() -> Result<AutoLaunch, String> {
         .set_app_name("Kensaku")
         .set_app_path(exe)
         .set_windows_enable_mode(auto_launch::WindowsEnableMode::CurrentUser)
-        .set_args(&[] as &[&str])
+        // The flag lets a sign-in launch open straight into the tray instead of
+        // raising a window that takes foreground focus from whatever the user
+        // is doing at login. Existing entries without the flag stay valid
+        // (`is_enabled` only checks that the value exists); `refresh_autostart_args`
+        // rewrites them once at the next release launch.
+        .set_args(&["--autostart"])
         .build()
         .map_err(|e| format!("Could not configure autostart: {}", e))?;
 
@@ -1803,6 +1809,26 @@ pub async fn set_autostart(enabled: bool) -> Result<(), String> {
             e
         )
     })
+}
+
+/// Rewrites an existing autostart entry so it carries the `--autostart` flag.
+///
+/// Entries registered before the flag existed still point at a bare executable
+/// path: a sign-in launch of those would open a focused app-mode window. This
+/// runs once per release launch, only when autostart is already enabled, and
+/// only writes to the current-user Run key (no prompt).
+pub fn refresh_autostart_args() {
+    if cfg!(debug_assertions) {
+        return;
+    }
+    let Ok(handle) = autostart_handle() else {
+        return;
+    };
+    if handle.is_enabled().unwrap_or(false) {
+        if let Err(e) = handle.enable() {
+            eprintln!("[Kensaku] could not refresh the autostart entry: {e}");
+        }
+    }
 }
 
 /// Removes autostart entries left behind by dev sessions.

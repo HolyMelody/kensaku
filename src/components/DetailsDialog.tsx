@@ -50,6 +50,7 @@ export function DetailsDialog({
     >
       <div
         role="dialog"
+        aria-modal="true"
         aria-label={t("title")}
         className="elevated overlay-in w-full max-w-[440px] rounded-sheet p-6"
       >

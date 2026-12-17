@@ -86,6 +86,7 @@ pub fn accurate_compiled() -> bool {
 }
 
 /// File name of the ONNX Runtime shared library on this platform.
+#[cfg(any(feature = "accurate-ocr", test))]
 fn runtime_file_name() -> String {
     format!(
         "{}onnxruntime{}",
@@ -103,6 +104,7 @@ fn runtime_file_name() -> String {
 ///
 /// A system copy is never preferred: Windows ships an old, API-incompatible
 /// `onnxruntime.dll` in System32, and a distro package can be any version.
+#[cfg(any(feature = "accurate-ocr", test))]
 fn runtime_candidates(exe: &Path, file_name: &str) -> Vec<PathBuf> {
     let Some(dir) = exe.parent() else {
         return Vec::new();
@@ -540,7 +542,9 @@ fn accurate_engine() -> Option<std::sync::Arc<paddleocr_rs_onnx::OcrEngine>> {
 }
 
 /// A tiny image with known text, used to prove the engine actually reads.
+#[cfg(feature = "accurate-ocr")]
 pub(crate) const SELF_TEST_IMAGE: &[u8] = include_bytes!("../tests/fixtures/ocr-ui-text/001.png");
+#[cfg(feature = "accurate-ocr")]
 pub(crate) const SELF_TEST_EXPECTED: &str = "open settings";
 
 /// Runs the accurate engine once on a known image and checks the words come

@@ -168,6 +168,8 @@ export interface KensakuConfig {
   excluded_extensions: string[];
   shortcut: string;
   max_results: number;
+  /** Rayon workers for the dedicated name fuzzy-search pool; applied clamped to 1..8 by the backend. */
+  name_search_threads?: number;
   is_setup_complete: boolean;
   semantic_enabled?: boolean;
   semantic_model?: string;
@@ -329,6 +331,8 @@ export interface IndexStats {
   health?: "ok" | "vacuum" | "rebuild";
   /** One-sentence advice attached to a non-ok verdict. */
   health_advice?: string;
+  /** Reclaimable bytes inside metadata.db (freelist/bloat); 0 when the db is unavailable. */
+  metadata_free_bytes?: number;
 }
 
 export type IngestPhase =
@@ -355,6 +359,8 @@ export interface RuntimeStats {
   watcher_ok: boolean;
   semantic_ready: boolean;
   model_id: string;
+  /** In-flight decoded-image byte budget (512 MiB by default, KENSAKU_DECODE_BUDGET_MB overrides). */
+  decode_budget_bytes?: number;
 }
 
 export interface SystemStats {
@@ -450,6 +456,7 @@ export function emptyStats(): SystemStats {
       watcher_ok: false,
       semantic_ready: false,
       model_id: "",
+      decode_budget_bytes: 0,
     },
   };
 }
