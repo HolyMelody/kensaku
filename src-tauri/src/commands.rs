@@ -394,6 +394,16 @@ pub fn stats_for(indexer: &crate::indexer::IndexerManager) -> Result<serde_json:
 
     let metadata_db_bytes = config_prefixed_bytes("metadata.db", false);
     let tantivy_bytes = dir_size_bytes(&KensakuConfig::index_dir());
+    let metadata_free_bytes = {
+        let db = indexer.metadata.read().db();
+        db.map(|db| db.bloat_free_bytes()).unwrap_or(0)
+    };
+    let index_health = crate::maintenance::assess_index_health(
+        tantivy_bytes,
+        metadata_db_bytes,
+        metadata_free_bytes,
+        files,
+    );
     let vector_bytes = {
         let db = indexer.metadata.read().db();
         db.map(|db| db.vector_bytes().unwrap_or(0)).unwrap_or(0)
@@ -479,6 +489,9 @@ pub fn stats_for(indexer: &crate::indexer::IndexerManager) -> Result<serde_json:
             "semantic_units": semantic_units,
             "metadata_db_bytes": metadata_db_bytes,
             "tantivy_bytes": tantivy_bytes,
+            "metadata_free_bytes": metadata_free_bytes,
+            "health": index_health.state,
+            "health_advice": index_health.advice,
             "vector_bytes": vector_bytes,
             "last_reconcile_secs_ago": last_reconcile_secs_ago,
         },

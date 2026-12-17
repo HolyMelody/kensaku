@@ -134,28 +134,58 @@ pub fn candidate_volumes() -> Vec<(PathBuf, u64)> {
 /// is steered elsewhere: 10 GiB.
 pub const MIN_SYSTEM_FREE_BYTES: u64 = 10 * 1024 * 1024 * 1024;
 
+/// Free bytes on the filesystem holding `path`, or the nearest ancestor that
+/// exists.
+///
+/// A fresh install asks about a directory that has not been created yet;
+/// `GetDiskFreeSpaceExW` fails on a missing path, so the probe walks up to the
+/// first existing parent instead of reporting "unknown".
+pub fn free_bytes_near(path: &Path) -> Option<u64> {
+    let mut cur = Some(path);
+    while let Some(candidate) = cur {
+        if candidate.exists() {
+            return free_bytes(candidate);
+        }
+        cur = candidate.parent();
+    }
+    None
+}
+
+/// The volume root a path lives on: `C:\` for `C:\Users\u`, `/` for `/home/u`.
+fn volume_root_of(path: &Path) -> PathBuf {
+    let mut components = path.components();
+    match components.next() {
+        // On Windows the first component of `C:\Users` is the `C:` prefix, not
+        // the root; pair it with the root so it compares equal to `C:\`.
+        #[cfg(windows)]
+        Some(std::path::Component::Prefix(prefix)) => {
+            PathBuf::from(format!("{}\\", prefix.as_os_str().to_string_lossy()))
+        }
+        Some(first) => PathBuf::from(first.as_os_str()),
+        None => PathBuf::new(),
+    }
+}
+
 /// Where to put a *new* data directory, given the platform default and the
 /// candidate volumes.
 ///
-/// Returns `None` when the platform default already has enough room, so the
-/// caller keeps the conventional location. Only a fresh install is steered:
-/// an existing data directory is never moved behind the user's back.
+/// Returns `None` when the platform default already has enough room, and also
+/// when the free space could not be probed (`None` is "unknown", never "full"),
+/// so the caller keeps the conventional location. Only a fresh install is
+/// steered: an existing data directory is never moved behind the user's back.
 pub fn preferred_data_dir(
     platform_default: &Path,
     platform_free: Option<u64>,
     volumes: &[(PathBuf, u64)],
 ) -> Option<PathBuf> {
-    if platform_free.is_some_and(|free| free >= MIN_SYSTEM_FREE_BYTES) {
+    let free = platform_free?;
+    if free >= MIN_SYSTEM_FREE_BYTES {
         return None;
     }
-    let system_root = platform_default
-        .components()
-        .next()
-        .map(|component| PathBuf::from(component.as_os_str()))
-        .unwrap_or_default();
+    let system_root = volume_root_of(platform_default);
     volumes
         .iter()
-        .filter(|(root, free)| *free >= MIN_SYSTEM_FREE_BYTES && root != &system_root)
+        .filter(|(root, free)| *free >= MIN_SYSTEM_FREE_BYTES && !root.starts_with(&system_root))
         .max_by_key(|(_, free)| *free)
         .map(|(root, _)| root.clone())
 }
@@ -203,8 +233,33 @@ mod tests {
         let volumes = [vol("D:\\", 400 * 1024 * 1024 * 1024)];
         assert_eq!(
             preferred_data_dir(Path::new("C:\\Users\\u"), None, &volumes),
+            None
+        );
+    }
+
+    #[test]
+    fn the_system_volume_is_never_chosen_even_when_it_is_the_roomiest() {
+        // `C:\Users\u` must recognise `C:\` as its own volume; picking the
+        // system drive would defeat the whole point of steering.
+        let volumes = [
+            vol("C:\\", 400 * 1024 * 1024 * 1024),
+            vol("D:\\", 50 * 1024 * 1024 * 1024),
+        ];
+        assert_eq!(
+            preferred_data_dir(
+                Path::new("C:\\Users\\u\\AppData\\Roaming\\kensaku"),
+                Some(2 * 1024 * 1024 * 1024),
+                &volumes
+            ),
             Some(PathBuf::from("D:\\"))
         );
+    }
+
+    #[test]
+    fn free_bytes_near_resolves_a_directory_that_does_not_exist_yet() {
+        let missing = std::env::temp_dir().join("kensaku-disk-probe-no-such-dir").join("data");
+        assert!(!missing.exists());
+        assert!(free_bytes_near(&missing).is_some());
     }
 
     #[test]

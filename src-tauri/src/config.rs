@@ -637,7 +637,9 @@ impl KensakuConfig {
         // drive, where a multi-hundred-MB index does not belong.
         match crate::util::disk::preferred_data_dir(
             &resolved,
-            crate::util::disk::free_bytes(&resolved),
+            // The fresh-install directory does not exist yet, so the free-space
+            // probe walks up to the nearest existing ancestor.
+            crate::util::disk::free_bytes_near(&resolved),
             &crate::util::disk::candidate_volumes(),
         ) {
             Some(volume) => {
@@ -1158,7 +1160,9 @@ mod tests {
         assert_eq!(cfg.ocr_engine, "accurate");
         assert_eq!(cfg.excluded_extensions, vec!["exe", "pem", "key"]);
         assert_eq!(cfg.excluded_dirs, vec![".git"]);
-        assert_eq!(cfg.content_max_file_size_mb, 100);
+        // v6 moved the 20 MB default to whatever the current default is (50 MB
+        // since the v9 resource tier), not to the number that was current then.
+        assert_eq!(cfg.content_max_file_size_mb, 50);
         assert_eq!(cfg.content_max_text_bytes, 4_000_000);
         assert_eq!(cfg.content_max_semantic_units, 48);
         assert_eq!(cfg.content_depth, "balanced");
@@ -1189,7 +1193,8 @@ mod tests {
         );
         assert!(cfg.excluded_extensions.iter().any(|e| e == "exe"));
         assert!(!cfg.excluded_dirs.iter().any(|d| d.contains('*')));
-        assert_eq!(cfg.content_max_file_size_mb, 100);
+        // The v9 resource tier caps a single document at 50 MB.
+        assert_eq!(cfg.content_max_file_size_mb, 50);
         // A fresh config round-trips without migrating anything.
         let json = serde_json::to_string(&cfg).unwrap();
         let (_, migrated) = KensakuConfig::parse_and_migrate(&json).unwrap();
@@ -1383,7 +1388,8 @@ mod tests {
             "config_version": 7
         }"#;
         let cfg = KensakuConfig::load_from_str(legacy);
-        assert_eq!(cfg.config_version, 8);
+        // The v8 step runs on the way to the current version (v9 today).
+        assert_eq!(cfg.config_version, CURRENT_CONFIG_VERSION);
         assert!(!cfg.auto_update);
         assert!(!cfg.auto_install_updates);
     }

@@ -249,17 +249,28 @@ mod tests {
 
     #[test]
     fn a_waiter_proceeds_once_space_is_released() {
+        use std::sync::mpsc;
         let budget = leak(100);
         let held = budget.acquire(100);
+        let (about_to_acquire, waiter_ready) = mpsc::channel();
+        let (granted, waiter_done) = mpsc::channel();
         let waiter = thread::spawn(move || {
-            let started = std::time::Instant::now();
+            about_to_acquire.send(()).unwrap();
             let _p = budget.acquire(50);
-            started.elapsed()
+            granted.send(()).unwrap();
         });
-        thread::sleep(Duration::from_millis(30));
+        // Only start counting once the waiter thread is actually about to
+        // call `acquire`, so a slow scheduler on a busy machine cannot make
+        // the check pass by accident — or fail without the code being wrong.
+        waiter_ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        thread::sleep(Duration::from_millis(50));
+        assert!(
+            waiter_done.try_recv().is_err(),
+            "waiter got a permit while the budget was fully held"
+        );
         drop(held);
-        let waited = waiter.join().unwrap();
-        assert!(waited >= Duration::from_millis(20), "waiter did not block");
+        waiter_done.recv_timeout(Duration::from_secs(5)).unwrap();
+        waiter.join().unwrap();
     }
 
     #[test]
