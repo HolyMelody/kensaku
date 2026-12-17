@@ -277,6 +277,25 @@ fn run_watcher(
     let mut last_rescan: Option<Instant> = None;
     let rescan_running = Arc::new(AtomicBool::new(false));
 
+    // Close the startup gap: the initial crawl walks the tree before any watch
+    // exists, so a file created or saved in between reports no event and is
+    // never indexed until the next crawl. One reconcile pass right after the
+    // watches are registered picks those paths up; unchanged entries are
+    // skipped by metadata comparison, so the pass only reads the directory
+    // listing.
+    if registered > 0 {
+        let cfg_now = config.read().clone();
+        if spawn_rescan(
+            &watched_dirs,
+            &cfg_now,
+            &metadata,
+            &content_index,
+            &rescan_running,
+        ) {
+            last_rescan = Some(Instant::now());
+        }
+    }
+
     loop {
         if stop.load(Ordering::SeqCst) {
             break;
