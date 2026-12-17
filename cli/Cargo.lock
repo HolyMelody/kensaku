@@ -3676,6 +3676,7 @@ name = "kensaku-cli"
 version = "1.0.5"
 dependencies = [
  "eframe",
+ "embed-resource",
  "interprocess",
  "kensaku",
  "libc",

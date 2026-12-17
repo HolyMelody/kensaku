@@ -89,6 +89,82 @@ fn legacy_backup_dirs(config_dir: &Path) -> Vec<PathBuf> {
     dirs
 }
 
+/// Size verdict for the index, surfaced by `index_state`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexHealth {
+    /// `ok`, `vacuum` or `rebuild`.
+    pub state: &'static str,
+    /// One sentence for a human or an agent, with the numbers behind it.
+    pub advice: String,
+}
+
+/// Above this much free-space inside `metadata.db`, compaction pays.
+pub const VACUUM_FREE_BYTES: u64 = 64 * 1024 * 1024;
+/// Below this file count the per-file average is too noisy to judge.
+pub const HEALTH_MIN_FILES: u64 = 500;
+/// Index bytes per file above which the content index is probably carrying
+/// deleted segments that a rebuild would drop.
+pub const REBUILD_BYTES_PER_FILE: u64 = 512 * 1024;
+
+/// Decides between "compact", "rebuild" and "leave it alone".
+///
+/// The rules are deliberately conservative: a rebuild means re-extracting
+/// every document, which costs far more than living with a slightly fat index.
+/// Only a clearly bloated index (large per-file average) is called out.
+pub fn assess_index_health(
+    tantivy_bytes: u64,
+    metadata_bytes: u64,
+    metadata_free_bytes: u64,
+    files: u64,
+) -> IndexHealth {
+    let per_file = if files > 0 {
+        tantivy_bytes / files
+    } else {
+        0
+    };
+
+    if metadata_free_bytes >= VACUUM_FREE_BYTES {
+        return IndexHealth {
+            state: "vacuum",
+            advice: format!(
+                "metadata.db holds {} MiB of freed pages ({} MiB total): run a compaction \
+                 (it runs automatically on the next start, or via a maintenance pass)",
+                metadata_free_bytes / (1024 * 1024),
+                metadata_bytes / (1024 * 1024),
+            ),
+        };
+    }
+
+    if files >= HEALTH_MIN_FILES && per_file > REBUILD_BYTES_PER_FILE {
+        return IndexHealth {
+            state: "rebuild",
+            advice: format!(
+                "content index averages {} KiB per file over {} files ({} MiB total), which \
+                 suggests superseded segments; a rebuild re-extracts everything, so schedule \
+                 it for idle time",
+                per_file / 1024,
+                files,
+                tantivy_bytes / (1024 * 1024),
+            ),
+        };
+    }
+
+    IndexHealth {
+        state: "ok",
+        advice: format!(
+            "{} MiB index for {} files ({} KiB/file){}",
+            (tantivy_bytes + metadata_bytes) / (1024 * 1024),
+            files,
+            per_file / 1024,
+            if files == 0 {
+                "; nothing indexed yet"
+            } else {
+                ""
+            },
+        ),
+    }
+}
+
 /// Measures everything Kensaku owns on disk.
 pub fn inventory() -> DataInventory {
     let config_dir = KensakuConfig::config_dir();

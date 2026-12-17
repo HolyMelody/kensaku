@@ -699,17 +699,41 @@ impl IndexerManager {
         config: &Arc<RwLock<KensakuConfig>>,
         battery: &Mutex<(Instant, bool)>,
         gate: &Mutex<Instant>,
+        cancel: &std::sync::atomic::AtomicBool,
     ) {
-        let crawl_mode = config.read().crawl_mode;
-        let should_pace = {
+        let (crawl_mode, pause_on_battery) = {
+            let cfg = config.read();
+            (cfg.crawl_mode, cfg.pause_indexing_on_battery)
+        };
+        let on_battery = {
             let mut cached = battery.lock();
             if cached.0.elapsed() >= Duration::from_secs(30) {
-                cached.1 = crate::util::power::should_pace(crawl_mode);
+                cached.1 = crate::util::power::on_battery();
                 cached.0 = Instant::now();
             }
             cached.1
         };
-        if !should_pace {
+
+        // `pause_indexing_on_battery`: stop the crawl outright while the
+        // machine is unplugged. The worker sleeps in two-second slices so a
+        // shutdown or a config change is still noticed promptly; the files
+        // already queued stay queued and the crawl resumes on AC power.
+        if pause_on_battery && on_battery {
+            while !cancel.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_secs(2));
+                let still_paused = {
+                    let cfg = config.read();
+                    cfg.pause_indexing_on_battery
+                };
+                if !still_paused || !crate::util::power::on_battery() {
+                    break;
+                }
+            }
+            return;
+        }
+
+        // `eco`: keep going, but leave the machine responsive.
+        if !crate::util::power::should_pace(crawl_mode) {
             return;
         }
 
@@ -1134,7 +1158,12 @@ impl IndexerManager {
                         // Search comes first: a user waiting on results must not
                         // queue behind a background scan.
                         Self::yield_to_queries(&producer_query_flag);
-                        Self::pace_on_battery(&producer_config, &battery_state, &pace_gate);
+                        Self::pace_on_battery(
+                            &producer_config,
+                            &battery_state,
+                            &pace_gate,
+                            &producer_cancel.as_ref(),
+                        );
 
                         // Image dimensions come from the file header, which is
                         // cheap. Perceptual hashing needs a full decode; doing
@@ -2079,15 +2108,29 @@ impl IndexerManager {
             )
         };
         let index_dir = KensakuConfig::index_dir();
-        let index_bytes = dir_size_bytes(&index_dir).saturating_add(prefixed_file_bytes(
-            &KensakuConfig::config_dir(),
-            "metadata.db",
-        ));
+        let tantivy_bytes = dir_size_bytes(&index_dir);
+        let metadata_bytes = prefixed_file_bytes(&KensakuConfig::config_dir(), "metadata.db");
+        let index_bytes = tantivy_bytes.saturating_add(metadata_bytes);
         let last_reconcile = last_modified_secs(&[
             KensakuConfig::config_dir().join("metadata.db"),
             index_dir.join("meta.json"),
         ]);
         let status = self.get_status();
+
+        // Size governance: the numbers an operator needs to decide between
+        // "compact the database", "rebuild the index" and "leave it alone".
+        let metadata_free_bytes = self
+            .metadata
+            .read()
+            .db()
+            .map(|db| db.bloat_free_bytes())
+            .unwrap_or(0);
+        let health = crate::maintenance::assess_index_health(
+            tantivy_bytes,
+            metadata_bytes,
+            metadata_free_bytes,
+            files,
+        );
 
         Ok(serde_json::json!({
             "files": files,
@@ -2096,6 +2139,12 @@ impl IndexerManager {
             "content_index_ready": self.content_index.read().is_some(),
             "semantic_units": semantic_units,
             "index_bytes": index_bytes,
+            "tantivy_bytes": tantivy_bytes,
+            "metadata_bytes": metadata_bytes,
+            "metadata_free_bytes": metadata_free_bytes,
+            "index_bytes_per_file": if files > 0 { index_bytes / files } else { 0 },
+            "health": health.state,
+            "health_advice": health.advice,
             "model_id": units_model_id,
             "active_model_id": active_model_id,
             "model_name": model_name,

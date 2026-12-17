@@ -295,7 +295,11 @@ pub fn sniff_format(path: &Path) -> DocumentFormat {
                 "odt" => DocumentFormat::Odt,
                 "ods" => DocumentFormat::Ods,
                 "odp" => DocumentFormat::Odp,
-                _ => DocumentFormat::Docx, // Default zip-office
+                // Any other ZIP is an archive, not an Office document. It used
+                // to default to Docx, so every `.zip` was parsed as a document
+                // and failed late; archives are indexed by name only and are
+                // never expanded.
+                _ => DocumentFormat::Unknown,
             };
         }
     }
@@ -451,9 +455,11 @@ pub(crate) fn extraction_concurrency() -> usize {
 }
 
 fn extraction_concurrency_for(cores: usize) -> usize {
-    // Each OCR session/child uses one CPU thread. Leave capacity for the UI,
-    // crawler and embedding worker; tiny machines must still make progress.
-    cores.saturating_sub(2).clamp(1, 8)
+    // Each OCR session/child uses one CPU thread, and a parse holds a whole
+    // file in memory. Leaving two cores for the UI/crawler is not enough on a
+    // 16 GB box: four concurrent 50 MB documents plus their decoded images is
+    // already half the decode budget, so the default is capped at 4.
+    cores.saturating_sub(2).clamp(2, 4)
 }
 
 /// Bounded slot pool paired with the extraction thread pool.

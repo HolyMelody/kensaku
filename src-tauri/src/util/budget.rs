@@ -17,13 +17,15 @@
 
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
-/// Default budget for decoded images in flight: 768 MiB.
+/// Default budget for decoded images in flight: 512 MiB.
 ///
 /// Large enough for several typical photos or screenshots at once, small enough
-/// that a 16 GB machine keeps most of its memory for everything else. Override
-/// with `KENSAKU_DECODE_BUDGET_MB` (for example on a workstation that wants more
+/// that a 16 GB machine keeps most of its memory for everything else. Two
+/// 100 MP scans no longer fit side by side, which is the intent: the second
+/// one waits instead of pushing the process into swap. Override with
+/// `KENSAKU_DECODE_BUDGET_MB` (for example on a workstation that wants more
 /// parallelism, or on a small machine that wants less).
-pub const DEFAULT_DECODE_BUDGET_BYTES: u64 = 768 * 1024 * 1024;
+pub const DEFAULT_DECODE_BUDGET_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Default budget for whole-document parsing in flight: 512 MiB.
 pub const DEFAULT_PARSE_BUDGET_BYTES: u64 = 512 * 1024 * 1024;
@@ -173,14 +175,11 @@ mod tests {
     }
 
     #[test]
-    fn decode_budget_is_768_mibibytes() {
-        // The decoded-image budget stays at 768 MiB; environment variable
+    fn decode_budget_is_512_mibibytes() {
+        // The decoded-image budget stays at 512 MiB; environment variable
         // KENSAKU_DECODE_BUDGET_MB may override the runtime value, but the
         // default itself must not drift.
-        assert_eq!(
-            DEFAULT_DECODE_BUDGET_BYTES,
-            768 * 1024 * 1024
-        );
+        assert_eq!(DEFAULT_DECODE_BUDGET_BYTES, 512 * 1024 * 1024);
     }
 
     #[test]

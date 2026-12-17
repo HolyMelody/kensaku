@@ -274,6 +274,27 @@ impl MetadataDb {
         );
     }
 
+    /// Bytes currently held by freed pages inside the database file.
+    ///
+    /// Cheap (two PRAGMAs, no table scan) and read-only, so `index_state` can
+    /// report it on every call. Returns 0 when the database cannot answer.
+    pub fn bloat_free_bytes(&self) -> u64 {
+        // Never block a status query behind a running batch insert: on
+        // contention, report 0 (the next call will answer).
+        let Some(conn) = self.conn.try_lock() else {
+            return 0;
+        };
+        let page_size = conn
+            .query_row("PRAGMA page_size", [], |row| row.get::<_, i64>(0))
+            .unwrap_or(0)
+            .max(0) as u64;
+        let freelist = conn
+            .query_row("PRAGMA freelist_count", [], |row| row.get::<_, i64>(0))
+            .unwrap_or(0)
+            .max(0) as u64;
+        page_size.saturating_mul(freelist)
+    }
+
     /// Cheap WAL checkpoint after a crawl commit. Non-blocking by design.
     pub fn checkpoint_passive(&self) {
         let conn = self.conn.lock();

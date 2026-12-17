@@ -306,8 +306,20 @@ impl HeadlessIndex {
         }
 
         let content_docs = self.content.as_ref().map(|c| c.num_docs()).unwrap_or(0);
-        let index_bytes = dir_size_bytes(&self.dir.join("index"))
-            .saturating_add(prefixed_file_bytes(&self.dir, "metadata.db"));
+        let tantivy_bytes = dir_size_bytes(&self.dir.join("index"));
+        let metadata_bytes = prefixed_file_bytes(&self.dir, "metadata.db");
+        let index_bytes = tantivy_bytes.saturating_add(metadata_bytes);
+        let metadata_free_bytes = self
+            .metadata
+            .db()
+            .map(|db| db.bloat_free_bytes())
+            .unwrap_or(0);
+        let health = crate::maintenance::assess_index_health(
+            tantivy_bytes,
+            metadata_bytes,
+            metadata_free_bytes,
+            files,
+        );
         let last_reconcile = last_modified_secs(&[
             self.dir.join("metadata.db"),
             self.dir.join("index").join("meta.json"),
@@ -337,6 +349,12 @@ impl HeadlessIndex {
             "content_docs": content_docs,
             "semantic_units": self.units.len() as u64,
             "index_bytes": index_bytes,
+            "tantivy_bytes": tantivy_bytes,
+            "metadata_bytes": metadata_bytes,
+            "metadata_free_bytes": metadata_free_bytes,
+            "index_bytes_per_file": if files > 0 { index_bytes / files } else { 0 },
+            "health": health.state,
+            "health_advice": health.advice,
             "model_id": units_model_id,
             "active_model_id": self.model.model_id,
             "model_name": self.model.name,

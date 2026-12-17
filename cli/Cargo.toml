@@ -44,3 +44,6 @@ strip = true
 
 [features]
 quick-ui = ["dep:eframe"]
+
+[build-dependencies]
+embed-resource = "3"

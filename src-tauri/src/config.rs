@@ -114,7 +114,12 @@ pub struct KensakuConfig {
     /// Enabled by default; users can opt into indexing hidden files.
     #[serde(default = "default_true")]
     pub skip_hidden: bool,
-    #[serde(default = "default_true")]
+    /// Semantic (vector) search is an extra pass over every indexed document
+    /// that writes embeddings and re-embeds on model changes. It is off by
+    /// default: a resident search box should not spend that CPU or disk unless
+    /// the user asks for it. Enabling it costs a re-embed pass, which the UI
+    /// states explicitly.
+    #[serde(default)]
     pub semantic_enabled: bool,
     #[serde(default = "default_semantic_model")]
     pub semantic_model: String,
@@ -131,6 +136,11 @@ pub struct KensakuConfig {
     /// deletes still apply while paused.
     #[serde(default)]
     pub pause_indexing: bool,
+    /// Stop background crawling entirely while the machine runs on battery
+    /// (the extraction workers sleep between capacity probes). On by default:
+    /// a laptop on battery should trade index freshness for runtime.
+    #[serde(default = "default_true")]
+    pub pause_indexing_on_battery: bool,
     /// Allow MCP agents to call the opt-in `reindex` write tool. Disabled by
     /// default; read-only tools are always available.
     #[serde(default)]
@@ -213,7 +223,12 @@ pub struct KensakuConfig {
     pub content_max_semantic_units: usize,
     /// Agent-surface scope: when non-empty, MCP/HTTP/CLI results and snippet
     /// reads are restricted to these roots (read-only scoping per root).
-    #[serde(default)]
+    ///
+    /// New configs default to the user's home directory, so an agent cannot
+    /// read outside the tree the user actually owns. An out-of-scope request
+    /// is rejected, never silently truncated. An empty list still means "no
+    /// restriction" for callers that deliberately want that.
+    #[serde(default = "default_agent_scoped_roots")]
     pub agent_scoped_roots: Vec<String>,
     /// Include files matched by `.gitignore` / `.cursorignore` in the index.
     /// Default false: ignore files are honored so agents see the same tree
@@ -332,11 +347,46 @@ fn default_content_depth() -> String {
     "balanced".to_string()
 }
 
-/// Books and manuals are often 20-100 MB because of their images while their
+/// Books and manuals are often 20-50 MB because of their images while their
 /// text is small; below this cap they get full-text search, above it they
-/// are still findable by name.
+/// are still findable by name. 50 MB keeps a 16 GB machine from spending
+/// minutes parsing a single scan while still opening most manuals.
 fn default_content_max_file_size_mb() -> u64 {
-    100
+    50
+}
+
+/// The user's home directory, as the default agent scope.
+///
+/// The home directory is the one tree the user unambiguously owns; anything
+/// outside it must be granted explicitly. An empty list is preserved when the
+/// platform cannot report a home directory, which keeps the old
+/// "unrestricted" behavior instead of locking every read out.
+fn default_agent_scoped_roots() -> Vec<String> {
+    dirs::home_dir()
+        .map(|home| vec![home.to_string_lossy().into_owned()])
+        .unwrap_or_default()
+}
+
+/// Below this, an existing data directory is worth warning about: the index
+/// cannot grow much further and a compaction needs room for a second copy.
+const TIGHT_DATA_DRIVE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Logs once per process when the data drive is nearly full.
+///
+/// A user with a 300 MB index and 1.5 GB free will hit "index write failed"
+/// with no explanation unless the reason is stated up front.
+fn warn_if_data_drive_is_tight(dir: &std::path::Path) {
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    let free = crate::util::disk::free_bytes(dir);
+    if free.is_some_and(|free| free < TIGHT_DATA_DRIVE_BYTES) {
+        WARNED.call_once(|| {
+            crate::say_err!(
+                "[Kensaku] only {} MiB free on the data drive ({}); the index may fail to grow",
+                free.unwrap_or(0) / (1024 * 1024),
+                dir.display()
+            );
+        });
+    }
 }
 
 /// About 2,000 pages of text. Extraction of ~6 MB measured 3.8 s, and the
@@ -388,7 +438,7 @@ pub fn normalize_language(raw: &str) -> Option<String> {
 }
 
 /// Version written by this build; see `parse_and_migrate`.
-pub const CURRENT_CONFIG_VERSION: u32 = 8;
+pub const CURRENT_CONFIG_VERSION: u32 = 9;
 
 /// Extensions skipped entirely (not even indexed by name).
 const DEFAULT_EXCLUDED_EXTENSIONS: &[&str] = &[
@@ -469,6 +519,30 @@ impl Default for KensakuConfig {
             // Misc
             ".Trash",
             "lost+found",
+            // Operating-system trees and their private caches. These only
+            // matter when someone points a root at a whole volume (`C:\`),
+            // where walking them costs minutes and indexes machine noise.
+            "Windows",
+            "Program Files",
+            "Program Files (x86)",
+            "ProgramData",
+            "$Recycle.Bin",
+            "System Volume Information",
+            "Recovery",
+            "PerfLogs",
+            "WinSxS",
+            "Installer",
+            "Package Cache",
+            "CrashDumps",
+            "INetCache",
+            "Temporary Internet Files",
+            // Package-manager caches that restage identical trees per project.
+            ".nuget",
+            ".conda",
+            ".terraform",
+            ".angular",
+            ".parcel-cache",
+            ".dart_tool",
         ]
         .into_iter()
         .map(String::from)
@@ -496,11 +570,12 @@ impl Default for KensakuConfig {
             is_setup_complete: false,
             first_scan_done: false,
             skip_hidden: true,
-            semantic_enabled: true,
+            semantic_enabled: false,
             semantic_model: "static".to_string(),
             semantic_f32_table: false,
             crawl_mode: CrawlMode::default(),
             pause_indexing: false,
+            pause_indexing_on_battery: true,
             mcp_allow_reindex: false,
             visual_search_beta_enabled: false,
             content_depth: default_content_depth(),
@@ -508,7 +583,7 @@ impl Default for KensakuConfig {
             content_max_text_bytes: default_content_max_text_bytes(),
             content_csv_head_rows: default_content_csv_head_rows(),
             content_max_semantic_units: default_content_max_semantic_units(),
-            agent_scoped_roots: Vec::new(),
+            agent_scoped_roots: default_agent_scoped_roots(),
             include_ignored: false,
             name_only_dirs: Vec::new(),
             extractors: Vec::new(),
@@ -547,7 +622,38 @@ impl KensakuConfig {
     pub fn config_dir() -> PathBuf {
         let env_dir = std::env::var_os("KENSAKU_DATA_DIR");
         let exe_path = std::env::current_exe().ok();
-        resolve_config_dir(env_dir.as_deref(), exe_path.as_deref(), dirs::config_dir())
+        let resolved = resolve_config_dir(env_dir.as_deref(), exe_path.as_deref(), dirs::config_dir());
+        if env_dir.is_some() {
+            // An explicit override is always honored verbatim.
+            return resolved;
+        }
+        if resolved.exists() {
+            // Never move an existing data directory: that would orphan the
+            // user's index (and any running GUI's expectations) mid-flight.
+            warn_if_data_drive_is_tight(&resolved);
+            return resolved;
+        }
+        // Fresh install: steer the data directory off a nearly full system
+        // drive, where a multi-hundred-MB index does not belong.
+        match crate::util::disk::preferred_data_dir(
+            &resolved,
+            crate::util::disk::free_bytes(&resolved),
+            &crate::util::disk::candidate_volumes(),
+        ) {
+            Some(volume) => {
+                let steered = volume.join("KensakuData");
+                crate::say!(
+                    "[Kensaku] system drive is short on space; placing data in {} instead of {}",
+                    steered.display(),
+                    resolved.display()
+                );
+                steered
+            }
+            None => {
+                warn_if_data_drive_is_tight(&resolved);
+                resolved
+            }
+        }
     }
 
     pub fn config_path() -> PathBuf {
@@ -688,6 +794,29 @@ impl KensakuConfig {
             cfg.auto_update = false;
             cfg.auto_install_updates = false;
             cfg.config_version = 8;
+            migrated = true;
+        }
+
+        if cfg.config_version < 9 {
+            // v9: the 16 GB resource tier.
+            //
+            // - Semantic search off: it re-embeds every document and is the
+            //   largest background cost that is not user-visible per file.
+            //   Turning it back on is one switch, and the UI states the cost.
+            cfg.semantic_enabled = false;
+            // - 100 MB was the old per-document cap; 50 MB keeps a scan from
+            //   occupying an extraction slot for minutes.
+            if cfg.content_max_file_size_mb == 100 {
+                cfg.content_max_file_size_mb = default_content_max_file_size_mb();
+            }
+            // - Agent scope defaults to the home directory. An install that
+            //   never set a scope previously allowed every indexed path; the
+            //   scope is now explicit so an out-of-scope read is refused
+            //   rather than silently allowed. Left alone when already set.
+            if cfg.agent_scoped_roots.is_empty() {
+                cfg.agent_scoped_roots = default_agent_scoped_roots();
+            }
+            cfg.config_version = 9;
             migrated = true;
         }
 

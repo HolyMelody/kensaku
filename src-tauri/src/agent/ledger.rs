@@ -42,10 +42,23 @@ pub struct LedgerEntry {
 }
 
 /// On-disk ledger document.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+///
+/// `Default` stamps the current version instead of zero: a fresh ledger used to
+/// be written with `"version": 0`, which made every new file look older than
+/// the format it was written in.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct LedgerFile {
     pub version: u32,
     pub entries: BTreeMap<String, LedgerEntry>,
+}
+
+impl Default for LedgerFile {
+    fn default() -> Self {
+        Self {
+            version: LEDGER_VERSION,
+            entries: BTreeMap::new(),
+        }
+    }
 }
 
 /// Process-wide lock guarding ledger read-modify-write cycles.

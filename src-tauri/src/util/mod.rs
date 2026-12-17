@@ -1,5 +1,6 @@
 pub mod budget;
 pub mod diag;
+pub mod disk;
 pub mod memory;
 pub mod power;
 pub mod priority;

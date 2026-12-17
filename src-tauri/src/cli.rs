@@ -19,6 +19,7 @@ kensaku-cli — search the local Kensaku index
 USAGE:
     kensaku-cli search \"<query>\" [--json] [--limit N] [--exhaustive] [--path P] [--ext E] [--since 7d|30d|1h]
     kensaku-cli state [--json]
+    kensaku-cli index [--json] [--timeout SECONDS]
     kensaku-cli mcp
     kensaku-cli serve [--port N]
     kensaku-cli connect <claude-desktop|claude-code|cursor> [--write]
@@ -47,6 +48,7 @@ where
     match command {
         "search" => run_search(&args[1..]),
         "state" => run_state(&args[1..]),
+        "index" => run_index(&args[1..]),
         "mcp" => match mcp::serve() {
             Ok(()) => EXIT_OK,
             Err(e) => {
@@ -224,6 +226,108 @@ fn parse_search_args(args: &[String]) -> Result<SearchOptions, String> {
         ext,
         since,
     })
+}
+
+/// One-shot headless crawl: build or refresh the index without a GUI, a
+/// daemon or a WebView. This is the entry point for "CLI/MCP only" setups and
+/// for scripted verification.
+fn run_index(args: &[String]) -> i32 {
+    if args.iter().any(|arg| arg == "-h" || arg == "--help") {
+        println!("{}", USAGE);
+        return EXIT_OK;
+    }
+
+    let mut json = false;
+    let mut timeout_secs = 1800u64;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--json" => json = true,
+            "--timeout" => match iter.next().and_then(|raw| raw.parse::<u64>().ok()) {
+                Some(secs) if secs > 0 => timeout_secs = secs,
+                _ => {
+                    eprintln!("kensaku-cli: '--timeout' needs a positive number of seconds");
+                    return EXIT_USAGE;
+                }
+            },
+            other => {
+                eprintln!("kensaku-cli: unknown option '{}'", other);
+                eprintln!();
+                eprintln!("{}", USAGE);
+                return EXIT_USAGE;
+            }
+        }
+    }
+
+    let config = crate::config::KensakuConfig::load();
+    if !config.is_setup_complete {
+        eprintln!(
+            "kensaku-cli: setup has not been completed; set \"is_setup_complete\": true and \
+             \"watched_dirs\" in {}",
+            crate::config::KensakuConfig::config_path().display()
+        );
+        return EXIT_FAILURE;
+    }
+
+    crate::util::memory::configure_allocator();
+    let manager = crate::indexer::IndexerManager::new(config);
+    manager.start_indexing();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+    let mut last = serde_json::Value::Null;
+    let mut stable = 0u32;
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        let state = match manager.state_json() {
+            Ok(state) => state,
+            Err(e) => {
+                eprintln!("kensaku-cli: could not read index state: {}", e);
+                return EXIT_FAILURE;
+            }
+        };
+        let indexed = state["content_indexed"].as_u64().unwrap_or(0);
+        let previous = last["content_indexed"].as_u64().unwrap_or(u64::MAX);
+        let busy = state["is_indexing"].as_bool().unwrap_or(false);
+        let extracting = state["extract_done"].as_u64().unwrap_or(0)
+            < state["extract_total"].as_u64().unwrap_or(0);
+
+        // Done once the crawl is idle and the content counter has held still
+        // across two samples: `is_indexing` briefly flips between phases.
+        stable = if !busy && !extracting && indexed == previous {
+            stable + 1
+        } else {
+            0
+        };
+        last = state;
+        if stable >= 2 {
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            eprintln!(
+                "kensaku-cli: indexing did not finish within {}s; continuing in the background is \
+                 not supported, rerun with a larger --timeout",
+                timeout_secs
+            );
+            return EXIT_FAILURE;
+        }
+    }
+
+    if json {
+        match serde_json::to_string_pretty(&last) {
+            Ok(encoded) => println!("{}", encoded),
+            Err(e) => {
+                eprintln!("kensaku-cli: could not encode state: {}", e);
+                return EXIT_FAILURE;
+            }
+        }
+    } else {
+        println!("files: {}", last["files"]);
+        println!("content_docs: {}", last["content_docs"]);
+        println!("index_bytes: {}", last["index_bytes"]);
+        println!("health: {}", last["health"]);
+        println!("advice: {}", last["health_advice"].as_str().unwrap_or(""));
+    }
+    EXIT_OK
 }
 
 fn run_state(args: &[String]) -> i32 {
