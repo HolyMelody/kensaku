@@ -255,6 +255,15 @@
 - **未做（NOT RUN）**：GUI 窗口级实测（无已构建的 Tauri GUI 可执行文件；`agent-desktop list-windows` 已确认无 Kensaku 窗口），由 jsdom 渲染测试 + Windows 注册表探针单测 + 静态核对替代。
 - **回滚**：`git revert 92b5618`。
 
+## LC-22 用户实机 GUI 搜索「m」无结果的排障（无代码改动）
+
+- **提交**：无（纯数据/操作修复；仓库工作区无改动，`kensaku-cli.exe` / `kensaku-daemon.exe` / GUI 均未重编，SHA 同 LC-21 与 R7）。
+- **现象**：用户截图——Kensaku 窗口搜索「m」→「还没有名为m的结果」，左下角 `0 个文件`，橙色 `3 个问题`。
+- **根因**（完整证据与命令输出见 `kensaku-notes/TRACE-empty-search.md`）：桌面上的窗口是 R7 窗口级实测用的 debug GUI 实例（`kensaku-build\target-msvc\debug\kensaku.exe`，00:30:15 构建，`E8EDBC14…DB109`），启动时被 `KENSAKU_DATA_DIR` 指到 `kensaku-notes\gui-test\data`——只监视 `gui-test\corpus` 的 4 个测试 txt（名字与内容都不含 `m`，也没有 pdf），且 R7 把夹具配置的 `is_setup_complete` 强写为 `true`（跳过首次设置向导）。本机从未有过真实用户库：`%APPDATA%\kensaku` 不存在、各盘根无 `KensakuData`、`HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 无 Kensaku 项。搜索链路无缺陷：CLI 同目录 `m`/`type:pdf`/`*` 均 0、`alpha`→1/`notes`→1/`会议`→1/`报告`→2；GUI 输入 `alpha`→`1 条结果`（notes.txt）；同版 CLI 对 bench 真语料 `data-code-after-real`（431 文件）`m`→55 条。`run_doctor` 15 项检查：13 正常 + 2 警告（`Model files` 缺 `model.safetensors/tokenizer.json/config.json` 3/3；`Accurate PP-OCR pack` 缺 3/3），都不阻塞关键词/文件名检索（语义、OCR 都关）。截图时的「3 个问题」= 同两条 + 挂载瞬间一条瞬态；重启后为 `2 个健康问题`。
+- **修复（数据层，均在 `E:\My_New\Sampan-Pro` 内）**：停掉夹具实例；新建 `kensaku-notes\user-data\config.json`（以 HEAD 默认 65 项 `excluded_dirs`、v9 为底，`watched_dirs=["E:\\考研","D:\\Book","D:\\Magzine"]`，`is_setup_complete=true`、`first_scan_done=false`、`app_mode="app"`、`language="zh"`、`theme="light"`、`semantic_enabled=false`、`ocr_enabled=false`、`auto_update=false`、`agent_scoped_roots=[]`）；用 `KENSAKU_DATA_DIR=…\user-data` 启动 GUI（pid 14264，01:28:49），界面显示「索引中 / 正在校验文件」。crawl 启动后（~80k 文件、~56 GB）截至 01:41 仍在 Phase 1 walking（`state --json`: files=0，`metadata.db-wal` 189,552 B），**`user-data` 上的 `search m` 尚未出结果，待 crawl 完成后复验**（`state --json`、`search m --json`，见 TRACE §8）。
+- **未做**：未改任何 `src/` / `src-tauri/` 代码，未新增单测、未重编；`gui-test\data` 夹具目录保留为证据、不再用于启动；未写 `%APPDATA%\kensaku`、未改注册表。
+- **回滚**：删除 `kensaku-notes\user-data\` 即可（无代码/提交可回滚）。若要回到 R7 的窗口实测状态，以 `KENSAKU_DATA_DIR=…\gui-test\data` 重启 GUI。
+
 ### 重放顺序（rebase / cherry-pick 链）
 
 上游基线 `2217a30` 之后，WP6 起的收尾提交按此顺序重放：
