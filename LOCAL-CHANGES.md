@@ -243,11 +243,23 @@
 - **验证**：`cargo check --tests --no-default-features` EXIT=0，lib 0 warning（`logs2/check-tests2.log`）；全量 lib `logs2/full-test-final4.log`；`tsc --noEmit` EXIT=0（`logs2/tsc3.exit`）；`vitest run --maxWorkers=2` 13 files / 72 tests passed EXIT=0（`logs2/vitest4.log`，依赖 `bun install --frozen-lockfile` 109 包，`node_modules/` 已在 `.gitignore` 未入库）；重编 `EXIT=0 5m26s`。
 - **回滚**：`git revert ba516f8`。
 
+## LC-21 第三轮收尾：焦点环对比度、daemon 警告清零、启动/自启单测、默认 feature 全量测试——提交 `92b5618`
+
+- **提交**：`92b5618`（`92b5618b9fb5b32b63da0da9007b59c58095b4bf`）`sampan: LC-21 close-out (focus ring uses full --blue for 3:1, daemon socket_path cfg(unix), startup-window + autostart Run-key tests, a11y/settings jsdom test)`
+- **焦点环对比度（`src/App.css`）**：`:focus-visible` 的外框由 `color-mix(in srgb, var(--blue) 70%, transparent)` 改为 `2px solid var(--blue)`。实测（`contrast.mjs` 的 `parseColor/composite/contrastRatio`）70% 混色在浅色 `--bg`/`--panel`/`--bg-sunken` 上为 2.84/2.90/2.76:1、深色 `--panel` 上 2.91:1，低于非文本 3:1；100% 实色后浅色 4.54/4.70/4.31/4.12:1、深色 5.39/4.66/4.95/3.95:1 全部 ≥3:1。`--blue` 值不变（浅 `#0071e3` / 深 `#0a84ff`）；`SearchBar` 光标 4.54 / 5.39:1、`SetupModal` 完成页 `text-blue` 说明文字落在 `.surface`（`--panel`）上 4.70 / 4.66:1（≥4.5）、`WindowModePicker` 装饰蓝在 `--accent-soft` 合成底上 ≥3.95:1。终判见 `kensaku-notes/ui-review-verify.md` 「LC-21 追加核验」。
+- **`kensaku-daemon` bin 的 `socket_path` never used 警告（`cli/src/bin/kensaku-daemon.rs`）**：`socket_path`（`$XDG_RUNTIME_DIR/kensaku.sock`）加 `#[cfg(unix)]` 与文档注释（Windows 走命名管道名 `kensaku`，见 `socket_name`）；不改变任何平台行为。`cargo check --manifest-path cli/Cargo.toml --bins` 0 warning（`kensaku-notes/logs2/lc21-check-cli.log`）。
+- **启动不抢焦点的可测化（`src-tauri/src/lib.rs`）**：把 `open_window_on_start = !is_setup || (app_mode == "app" && !launched_at_login)` 提取为 `fn should_open_window_on_start(is_setup, app_mode, launched_at_login) -> bool`（调用处不变），在 `reset_tests` 加两条单测 `app_mode_opens_its_window_unless_launched_at_login`、`launcher_mode_starts_in_the_tray_but_pending_setup_always_opens`。
+- **自启参数注册表探针（`src-tauri/src/commands.rs` `mod tests`）**：新增 `#[cfg(windows)]` 测试 `autostart_run_value_carries_the_flag_and_disable_removes_it`——以一次性值名 `KensakuAutostartProbe<pid>` 按 `autostart_handle` 相同选项（`AutoLaunchBuilder` + `WindowsEnableMode::CurrentUser` + `set_args(&["--autostart"])`）enable → `reg query HKCU\...\Run /v <name>` 断言含 `--autostart` → disable → 断言 `is_enabled()==false` 且 `reg query` 失败（清理探针值，不碰真实 `Kensaku` 项）。
+- **前端 a11y / 设置页性能卡的组件级渲染测试（新增 `src/components/CloseoutA11y.test.tsx`，4 tests）**：jsdom + `createRoot` 断言 `PreviewDialog` / `DetailsDialog` / `SetupModal` 的 `role="dialog"`、`aria-modal="true"`、`aria-label`（`preview.title` / `title` / `folders.title`）；`Settings` 通用页「性能与内存」卡：标题、线程 `Stepper` 默认 4、`+` 按钮 `aria-label="stepper.increase"` 点击后变 5、保存按钮由 `disabled` 变可点、`save_config` 入参 `config.name_search_threads === 5`；解码预算读 `get_stats().runtime.decode_budget_bytes`（536870912 → 显示 `512 MB`）。
+- **验证**：默认 feature（`accurate-ocr` 开）全量 lib 单测 `logs2/full-test-default.log`：`627 passed; 0 failed; 14 ignored`，`EXIT=0 elapsed=52m42s`（含上文 3 条新 Rust 单测 `ok`；14 条 ignored 全部为需真实 OCR/embedding 模型目录或人工计时的手动用例，属环境/门槛，不是失败）；`--no-default-features` 的 `cargo check --tests` 0 warning（`logs2/lc21-check-nodefault.log`）；cli 两个 bin 的 `cargo check --bins` 0 warning；`tsc --noEmit` EXIT=0（`logs2/tsc-lc21.log`）；`vitest run --maxWorkers=2` 14 files / 76 tests passed EXIT=0（`logs2/vitest-lc21b.log`）；重编 `logs2/msvc-rebuild.log`：`EXIT=0 elapsed=5m48s`，0 warning；`smoke_kensaku.py` 18/18 passed `SMOKE_EXIT=0`（`logs2/smoke-lc21.txt`）；新二进制 `kensaku-cli.exe` 66,818,048 B `8BB574DFE2920B93CD6398F0BEE6B7705DA6776673AFEA39CA3181E3C0EE433B`、`kensaku-daemon.exe` 66,312,192 B `5B08C5A65232D0A1CAA1D9F692C6258777C8FC714788CAA8638C4858CA72A3B3`。
+- **未做（NOT RUN）**：GUI 窗口级实测（无已构建的 Tauri GUI 可执行文件；`agent-desktop list-windows` 已确认无 Kensaku 窗口），由 jsdom 渲染测试 + Windows 注册表探针单测 + 静态核对替代。
+- **回滚**：`git revert 92b5618`。
+
 ### 重放顺序（rebase / cherry-pick 链）
 
 上游基线 `2217a30` 之后，WP6 起的收尾提交按此顺序重放：
 
-`361a04f` → `5bcd9de` → `62cd150` → `8bdcdcb` → `0664287` → `4464b2c` → `ba516f8`
+`361a04f` → `5bcd9de` → `62cd150` → `8bdcdcb` → `0664287` → `4464b2c` → `ba516f8` → `70d9f09` → `92b5618` → （LC-21 台账 `docs: LC-21 ledger entry`）
 
 （LC-01..LC-07 为更早的 wp1..wp5 接线提交，已在分支历史内；重放时按本文件顺序逐条 cherry-pick。）
 
