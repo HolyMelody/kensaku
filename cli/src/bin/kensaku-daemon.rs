@@ -9,6 +9,10 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+/// Unix only: the raw socket file lives in `$XDG_RUNTIME_DIR` (or the config
+/// dir). Windows uses the named-pipe name `kensaku` in `socket_name` instead,
+/// so this helper is never called there.
+#[cfg(unix)]
 fn socket_path(config_dir: &Path) -> PathBuf {
     if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") {
         Path::new(&runtime).join("kensaku.sock")

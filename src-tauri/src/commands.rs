@@ -1869,6 +1869,57 @@ mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    /// The builder options `autostart_handle` uses (current-user Run key +
+    /// `--autostart`) make Windows write `"<exe>" --autostart` into
+    /// HKCU\...\Run. Uses a throw-away value name and removes it again so the
+    /// real `Kensaku` entry is never touched.
+    #[cfg(windows)]
+    #[test]
+    fn autostart_run_value_carries_the_flag_and_disable_removes_it() {
+        let name = format!("KensakuAutostartProbe{}", std::process::id());
+        let exe = std::env::current_exe().unwrap();
+        let handle = AutoLaunchBuilder::new()
+            .set_app_name(&name)
+            .set_app_path(exe.to_str().unwrap())
+            .set_windows_enable_mode(auto_launch::WindowsEnableMode::CurrentUser)
+            .set_args(&["--autostart"])
+            .build()
+            .unwrap();
+        let query = || {
+            std::process::Command::new("reg")
+                .args([
+                    "query",
+                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                    "/v",
+                    &name,
+                ])
+                .output()
+                .unwrap()
+        };
+
+        handle.enable().unwrap();
+        let before = query();
+        assert!(handle.is_enabled().unwrap());
+        handle.disable().unwrap();
+        let after = query();
+
+        let text = String::from_utf8_lossy(&before.stdout).into_owned();
+        assert!(before.status.success(), "reg query failed: {text}");
+        assert!(
+            text.contains("--autostart"),
+            "Run value must carry --autostart: {text}"
+        );
+        assert!(
+            !handle.is_enabled().unwrap(),
+            "disable() must remove the probe value"
+        );
+        assert!(
+            !after.status.success(),
+            "probe value still present after disable: {}",
+            String::from_utf8_lossy(&after.stdout)
+        );
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn rss_uses_the_kernel_page_size() {

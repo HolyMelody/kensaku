@@ -430,7 +430,7 @@ pub fn run() {
     // would pull foreground focus away from whatever the user is doing. The
     // tray icon is right there; clicking it shows and focuses the window.
     let launched_at_login = std::env::args().any(|a| a == "--autostart");
-    let open_window_on_start = !is_setup || (config.app_mode == "app" && !launched_at_login);
+    let open_window_on_start = should_open_window_on_start(is_setup, &config.app_mode, launched_at_login);
 
     let (indexer_manager, daemon_client) = if daemon_available {
         (
@@ -700,6 +700,17 @@ pub fn run() {
         });
 }
 
+/// Whether the startup launch should raise the main window.
+///
+/// Desktop-app mode opens its window, launcher mode starts in the tray, and a
+/// pending first-run setup always needs UI. A sign-in launch (`--autostart`,
+/// written into the Run entry by `commands::autostart_handle`) never raises
+/// the window: `show()` focuses it, which at login would take foreground focus
+/// from whatever the user is doing.
+fn should_open_window_on_start(is_setup: bool, app_mode: &str, launched_at_login: bool) -> bool {
+    !is_setup || (app_mode == "app" && !launched_at_login)
+}
+
 #[cfg(test)]
 mod reset_tests {
     use super::*;
@@ -790,5 +801,23 @@ mod reset_tests {
 
     fn reset_pending_at(dir: &std::path::Path) -> bool {
         reset_marker_path_in(dir).exists()
+    }
+
+    #[test]
+    fn app_mode_opens_its_window_unless_launched_at_login() {
+        assert!(should_open_window_on_start(true, "app", false));
+        assert!(
+            !should_open_window_on_start(true, "app", true),
+            "a sign-in launch stays in the tray instead of taking focus"
+        );
+    }
+
+    #[test]
+    fn launcher_mode_starts_in_the_tray_but_pending_setup_always_opens() {
+        assert!(!should_open_window_on_start(true, "launcher", false));
+        assert!(!should_open_window_on_start(true, "launcher", true));
+        assert!(should_open_window_on_start(false, "launcher", false));
+        assert!(should_open_window_on_start(false, "launcher", true));
+        assert!(should_open_window_on_start(false, "app", true));
     }
 }

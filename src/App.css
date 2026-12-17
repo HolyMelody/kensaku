@@ -239,8 +239,10 @@
     font-weight: 600;
   }
 
+  /* Full-strength --blue: the 70% mix fell under the 3:1 non-text minimum
+     against --bg / --panel / --bg-sunken (measured 2.76–2.90:1 in light). */
   :focus-visible {
-    outline: 2px solid color-mix(in srgb, var(--blue) 70%, transparent);
+    outline: 2px solid var(--blue);
     outline-offset: 2px;
     border-radius: var(--r-small);
   }
