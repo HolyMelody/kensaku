@@ -264,6 +264,34 @@
 - **未做**：未改任何 `src/` / `src-tauri/` 代码，未新增单测、未重编；`gui-test\data` 夹具目录保留为证据、不再用于启动；未写 `%APPDATA%\kensaku`、未改注册表。
 - **回滚**：删除 `kensaku-notes\user-data\` 即可（无代码/提交可回滚）。若要回到 R7 的窗口实测状态，以 `KENSAKU_DATA_DIR=…\gui-test\data` 重启 GUI。
 
+## LC-23 user-data 实机验收：walk 慢修、进度可见性、健康规则、夹具清理（提交 `sampan: LC-23 …`）
+
+- **改动文件**（`src-tauri/src/`）：`indexer/walker.rs`（`PathFacts` / `path_facts`：`std::fs::metadata` → `GetFileAttributesExW`，Windows 下 walk 由分钟级降到 9.5–20.5 s；`walk_directories_with_progress` 进度回调）、`indexer/mod.rs`（crawl 时间线写 crashlog：walk/metadata/extraction/finished；per 500 条进度）、`maintenance.rs`（`assess_index_health` 增 `deleted_docs` 入参：`per_file > 512 KiB` 且 `deleted_docs > 0` 才报 `rebuild`）、`commands.rs`、`agent/mod.rs`（调用方适配）、`src/components/IndexingBanner.tsx`（walk 进度显示）。
+- **不改**：路由/打分语义、schema、前端其它组件。
+- **Why**：user-data 上 crawl 的 walk 阶段耗时异常（`std::fs::metadata` 在 Windows 走 `CreateFileW`，被 on-access filter 拖到 15–17 ms/文件）；`state --json` 的 `health="rebuild"` 仅凭 per-file 均值报警，没有看是否真有 deleted docs。
+- **验证**：`logs2\full-test-default.log` 633 passed / 0 failed / 14 ignored；实机 crawl 121.0 s（walk 20.5 s / metadata 0.7 s / extraction 98.8 s）；右键菜单 → 预览/详情对话框快照（`gui-test\snap-ud2-previewdialog.json` / `snap-ud2-detailsdialog.json`）；`--autostart` 实测：主窗口不创建（仅 debug 控制台窗），`HKCU\…\Run` 无 Kensaku 项。
+- **夹具清理**：`gui-test\data` → `gui-test\fixture-data-archived-20261218`；删 `kensaku-notes\probe-timing\`、`kensaku-notes\tmp_schema.py`。
+- **回滚**：`git revert <LC-23 commit>`。
+
+## LC-24-A 索引 13 GB 膨胀：死段 GC + 孤儿段清扫（提交 `sampan: LC-24 …`）
+
+- **改动文件**：`src-tauri/src/indexer/content.rs`（`ContentIndex::garbage_collect()`；`ContentIndex::sweep_orphan_segments()`；`index_dir` 字段；`new()` 末尾依次调用两者并写 `kensaku.log`：`index gc at open: managed deleted X, failed Y; orphan segments deleted A, failed B`；新增单测 `orphan_segment_files_are_swept_at_open`）、`src-tauri/src/indexer/mod.rs`（crawl finished 后对 content index 调 `garbage_collect()`，写 `scan: index gc — deleted …`）。新增诊断示例 `src-tauri/examples/index_stats.rs`（`cargo run --example index_stats` 打印 docs / content_raw 分布；日志 `logs2\index-stats.log`）。
+- **根因**：不是数据膨胀。活索引 5 段 2.53 GB（`content_raw` 1619 MiB / 20590 doc，p50 4 KiB）正常；13 GB 中有 10.7 GB 是**删不掉的死段**：① 合并后旧段被本进程 reader 的 mmap 持有，Windows `fs::remove_file` 失败，tantivy 只在下次 commit 重试 → crawl 一结束就永远留在盘上；② `run_rebuild` 的 `remove_dir_all(index_dir)` 在 Windows 删得掉 `meta.json`/`.managed.json` 却删不掉 mmap 中的段文件，随后 `ContentIndex::new` 走 `Index::create_in_dir` 新建 `.managed.json` → 旧段脱离 managed，tantivy GC 永不回收（02:06–02:35 的 11 组段即反复 rebuild 的残留）。
+- **关键点**：孤儿清扫用 `SegmentId::uuid_string()`（32 hex）比对文件名，不能用 `short_uuid_string()`（仅 8 位，会误删活段——单测抓到过）。
+- **验证**：user-data 重启（10:28:45，`kensaku.exe` 10:27:12 / `5F07F3EE…C750`）：`index gc at open: managed deleted 0, failed 0; orphan segments deleted 46, failed 0`，index 13.66 GB → 2.47 GB；`state --json`：`health="ok"`、`index_bytes=2,660,606,187`、`index_bytes_per_file=113,925`、`health_advice="2537 MiB index for 23354 files (110 KiB/file)"`。
+- **回滚**：`git revert <LC-24 commit>`；数据层无需回滚（GB 级死文件已被删）。
+
+## LC-24-B `search mz` 排序噪声：fuzzy 紧凑度闸门 + 拼音命中优先（同一提交）
+
+- **改动文件**：`src-tauri/src/search/fuzzy.rs`（`allowed_slack(n) = (n/4).max(1)`、`indices_are_tight`、`tight_match`；`score_entry` 增 `indices: &mut Vec<u32>`；新测试 `scattered_subsequence_letters_are_not_a_fuzzy_match`、`near_typo_still_matches_a_dropped_or_repeated_letter`）、`src-tauri/src/search/pinyin.rs`（`search_pinyin` 质量排序 class 0/1/2 → key 长度 → id；新测试 `shorter_initials_key_ranks_first`；`table_is_rebuilt_when_generation_changes` 期望更新）、`src-tauri/src/search/mod.rs`（name tier 先 pinyin 后 fuzzy；RRF 权重 `_ if pinyin_hits > 0 => (1.3, 0.8, 0.8, 0.5)`；新测试 `pinyin_initials_outrank_content_only_and_loose_fuzzy_hits`）。
+- **Why**：`mz` 在 user-data 上头部是内容层命中的 PDF（601658_2021.pdf score 0.997）与无阈值子序列 fuzzy 名（p83-menu-zoom.png、Magzine…），拼音首字母命中（民主.md 等）排到 #441–#472（0.158）。
+- **验证**（user-data，`kensaku-cli.exe` 10:34:50 / `6198B47A…58A0`，limit 100）：`total 473 → 226`；top20 全为 FileName 命中（名著.md 0.988、民主.md #2 0.972、民族.md、美洲.md、明治维新.md、毛泽东思想万岁.pdf…）；无关 PDF 首个 #38（601658_2021.pdf 0.612）；GUI 复测 `gui-test\shot-lc24-gui-mz.png`。对照表与命令见 `kensaku-notes\TRACE-empty-search.md` §13。
+- **回滚**：同 LC-24 提交（`git revert`）。
+
+### 重放顺序（补充）
+
+`… → 92b5618 → (LC-21 台账) → ac7fa49 (LC-22) → <LC-23/24 代码提交> → <LC-23/24 台账提交>`
+
 ### 重放顺序（rebase / cherry-pick 链）
 
 上游基线 `2217a30` 之后，WP6 起的收尾提交按此顺序重放：
