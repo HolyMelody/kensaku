@@ -296,9 +296,99 @@
 - **验证**：`logs2\full-test-default.log` 634 passed / 0 failed / 14 ignored（新增 1 条）；`content-orphan-tests.log` 2 passed。user-data 重启（10:55:15，`kensaku.exe` 10:53:21 / `F500BA54…1B74`）：`index gc at open: … orphan segments deleted 13, failed 0`，4.678 GB → 2.469 GB；之后 5 分钟每 30 s 采样（`logs2\lc24d-growth.txt`）：恒 2.47 GB，orphanIds=0，live 段 289dd308(1937 MB)+c656f5cc(591 MB)+4 个 ≤1 MB 小段，小段随提交分分合合、总大小不变；`state --json`（`logs2\state-lc24d-after.json`）：`files=23391`、`content_docs=20647`、`index_bytes=2,664,280,052`、`index_bytes_per_file=113,901`、`health="ok"`；`search mz`（`logs2\search-mz-after-d.json`）：`total=226`，top20 全 FileName、民主.md #2（0.971）。
 - **回滚**：`git revert 576768d`。
 
+## LC-25 收尾五项：拼错容错、对话框焦点、PDF 早停与 skip 原因、release 构建（提交 `29e7dd8`）
+
+**触发**：LC-24 之后仍余五项——R7/R8 的对话框可访问树与登录自启、30 个 pending PDF/HTML 的超时根因、release GUI 构建、清理与文档、回执。另有一条硬要求：`recieve` 这种拼写必须仍能搜到；若不能，要修代码而不是改测试。
+
+### LC-25-1 拼错一个字母仍能搜到：判定为能力缺口，改代码
+
+- **改动文件**：`src-tauri/src/search/fuzzy.rs`。
+- **判定过程**：LC-24-B 的紧凑度闸门之后，name tier 只剩 `tight_match`（nucleo `atom.indices()`），本质是**子序列**匹配。拿四个变体对目标词 `receive` 各测一次：
+
+  | 变体 | 差错类型 | 是否为 `receive` 的子序列 | 闸门后命中 |
+  | --- | --- | --- | --- |
+  | `recive` | 漏一个 `e` | 是（r,e,c,i,v,e 顺序不变） | 命中 |
+  | `receve` | 漏一个 `i` | 是 | 命中 |
+  | `recieve` | `i`/`e` 邻位换位 | **不是**（i 出现在 e 之前） | 不命中 |
+  | `receieve` | 多一个 `e`（8 字 vs 7 字） | **不是**（比目标词长） | 不命中 |
+
+  结论：**「拼错一个字母仍能搜到」在产品上成立、在实现上不成立**，失效的恰好是最常见的打字错误（邻位换位）。因此按「先判定、再修代码」的顺序处理：**改实现，不改测试**。原先「把 `recieve` 换一种拼法让它通过」的做法属于把回归写成通过，已撤销。
+- **实现**：新增 one-edit 兜底，只在上一级子序列匹配失败后才跑。
+  - `within_one_edit(needle, window)`：最优串对齐距离 ≤1（单替换 / 单插入 / 单删除 / 单相邻换位）；先跳过公共前缀，只比对剩余部分，避免整表 DP。
+  - `typo_match(needle, haystack, buf)`：对 haystack 取长度 `n-1 / n / n+1` 的滑窗逐个比对，命中即返回；两侧统一小写（`flat_map(char::to_lowercase)`）。
+  - `typo_needle(pattern)`：只对「恰好一个 atom 且非负向」的 pattern 启用，取 `atom.needle_text()` 小写；多 atom 的 AND 语义与 `-negative` 语义兜底层无法正确表达，直接不启用。
+  - `MIN_TYPO_NEEDLE_CHARS = 4`：`mz` 这种 2 字查询的任一编辑都是别的真实文件名（`ma`、`nz`、`mzz`），必须继续走原闸门；`TYPO_SCORE = 0`：兜底命中恒排在子序列命中之后，正字永远赢过错字。
+  - `score_entry` 增 `typo_buf: &mut Vec<char>` 与 `typo_needle: Option<&[char]>`（加 `#[allow(clippy::too_many_arguments)]`）；path 与 name 两级各自「先子序列、失败才兜底」，name 仍按 `name_score * 2` 加权；`search()` 一次性算出 needle，并行 `map_init` 的 state 从三元组扩到四元组，顺序路径同样带缓冲。
+- **测试**（`kensaku-notes\logs2\fuzzy-tests.log`，**9 passed / 0 failed / 641 filtered out**，EXIT=0，4m40s 含编译 3m37s）：
+  - 新增 `single_letter_mistakes_on_a_real_word_still_match`：`recieve` / `recive` / `receve` / `receieve` 四个变体全部命中 `receive.rs`，并断言不沾 `Cargo.toml` / `settings.json`（兜底不许扩散到 1 编辑以外的名字）。
+  - 新增 `one_edit_fallback_never_widens_short_queries`：`mz` 仍不命中 `ma.md` / `nz.md` / `p83-menu-zoom.png`，`mz.py` 仍命中。
+  - `near_typo_still_matches_a_dropped_or_repeated_letter` 只保留真正的子序列场景（`setings` / `carg`），`recive` 移入上面的四变体测试。
+- **真实语料复核**（user-data，`logs2\lc25-typo-*.json`，limit 8）：
+  - `bdy2024`（`y`/`d` 邻位换位，子序列不可能命中）→ `D:\library\_tmp\cn\byd2024.pdf` **FileName #1，score 0.998**；
+  - `byd2024` 正字 → 同一文件 **Both，score 1.348**，高于错字版 → 兜底不改排序；
+  - 负控：`recieve` 在真实语料只有内容层命中（有一篇 2006 年博客原文就写成 `recieve`），没有凭空造出文件名。
+- **已知权衡**：1 编辑兜底对「任意子串的 1 编辑邻居」都生效，所以 `recive` 也会命中 `_hints_recovered.json`（`recive` ↔ `recove`，单替换）。这是 1 编辑语义的固有噪声，查询越短越明显；用 `TYPO_SCORE = 0` 与 4 字下限把它压在真命中之下，没有引入词典或词边界约束（避免新增外部依赖）。
+
+### LC-25-2 对话框焦点：可访问名称、焦点陷阱、`aria-describedby`
+
+- **改动文件**：新增 `src/lib/modalFocus.ts`；`src/components/PreviewDialog.tsx`、`src/components/DetailsDialog.tsx`；`src/components/CloseoutA11y.test.tsx`。
+- **改动前**：两个对话框只有 `role="dialog" aria-modal="true" aria-label=…`，DOM 里没有任何焦点管理——Tab 会走回对话框背后的结果列表，关闭后焦点停在被卸载的节点上。
+- **改动**：
+  - `useModalFocus(container)`：mount 时记住 `document.activeElement`，把焦点移到框内第一个可聚焦元素（没有则聚焦带 `tabIndex={-1}` 的容器本身）；`keydown` 的 Tab / Shift+Tab 在首尾之间循环；`focusin` 把跑到框外的焦点拉回；unmount 时 `previous?.focus()` 归还。
+  - `FOCUSABLE` = `a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])`，并排除 `aria-hidden`。
+  - `PreviewDialog`：`ref` + `useModalFocus` + `useId()` 生成 `describedBy`（剥掉 React id 里的标点，`preview-…`），`aria-describedby` 指向 `${describedBy}-file` 与 `${describedBy}-path` 两个 `<p>`。
+  - `DetailsDialog`：同样 `ref` / `aria-describedby="{describedBy}-file"` / `tabIndex={-1}`，文件名 `<p>` 带 id。
+  - **顺带修掉一个焦点进框后才暴露的旧 bug**：`PreviewDialog` 的全局 keydown 原本对 Space / Enter 无条件 `preventDefault`，焦点一旦进框，在「关闭」按钮上按 Enter 会**同时**触发打开文件；改为先算 `onControl = target.closest('button, a[href], input, select, textarea, [role="button"]')`，Escape 永远关闭，Space / Enter 只在非控件上生效。
+- **单测**（`CloseoutA11y.test.tsx` 新增 `dialog focus containment after LC-25`，自带 localHost/localRoot 以便断言 unmount 那一刻的焦点归还）：焦点进框、Tab 从末位绕回首、Shift+Tab 从首位绕到末、`trigger.focus()` 后被 `focusin` 拉回、unmount 后归还 trigger；详情框同样。jsdom 陷阱：`KeyboardEvent` 的 `cancelable` 默认 false，`preventDefault()` 不会让 `defaultPrevented` 变 true，断言会假失败，需显式 `cancelable: true`。结果：`logs2\fe-tsc-lc25.log` TSC EXIT=0；`logs2\fe-a11y-lc25.log` **6 passed / 0 failed**。
+- **GUI 级可访问树核对**（窗口加载 `http://localhost:1420/` 指向本轮新构建的 `dist`，证据 `kensaku-notes\gui-test\snap-lc25-*.json`）：
+
+  | 项 | 观察 |
+  | --- | --- |
+  | 预览框可访问名称 | UIA 出现 `window name=[预览]`，子树含 `button [打开]`、`button [关闭]` |
+  | 详情框可访问名称 | UIA 出现 `window name=[详情]`，子树含文件名、`option [位置]/[大小]/[修改时间]` 与 `button [完成]`（框内唯一可聚焦控件） |
+  | 焦点自动进入 | 打开详情后 `focused` = `button [完成]`；打开预览后 `focused` = `button [打开]` |
+  | 焦点陷阱 | 预览框内连按 Tab：`打开` → `关闭` → `打开`（首尾循环，背后列表拿不到焦点） |
+  | Escape 关闭 | `{ESC}` 后 `window [预览]` 节点消失，焦点回到 `document [Kensaku]` |
+
+- **边界（如实记录）**：① UIA 没有 `aria-modal` 这个属性，`aria-modal="true"` 只能在 DOM 层核验（jsdom 的 `getAttribute` 断言仍在）；GUI 层能证明的是「对话框被暴露为带名字的独立 window 节点 + 焦点进框 + Tab 不得逃逸」。② 从右键菜单进入时 DOM 并未把焦点交给结果卡片，因此 GUI 层的「关闭后归还」只能观察到焦点回到 `document`，「归还到 trigger」由 jsdom 用例覆盖。③ `agent-desktop press` 在本机报 `ACTION_FAILED: Application has no verified keyboard focus`（而 `GetForegroundWindow()` 已确认前台就是 kensaku 主窗口），故 Tab / Escape 改用 `SendKeys` 在前台投递，投递前后用 UIA `focused` 复核。
+
+### LC-25-3 PDF/HTML 提取超时：根因改判 + 早停预算 + skip 原因落库
+
+- **改动文件**：`src-tauri/src/indexer/extract/pdf.rs`、`src-tauri/src/indexer/extract/mod.rs`、`src-tauri/src/indexer/content.rs`、`src-tauri/src/indexer/mod.rs`、`src-tauri/src/indexer/metadata_db.rs`；新增 `src-tauri/examples/extract_probe.rs`（测量用，不进产品路径）。
+- **口径先对齐**：「30 个 pending」在当前 `metadata.db` 里**不是** `content_pending=1`（实测 0 行），而是 **`retry_count > 0` 恰好 30 行**（27 个 retry=1、3 个 retry=2；26 个 PDF + 4 个文本，其中 2 个 0 字节）。
+- **逐文件实测**（`extract_probe.rs`，对 30 个文件各跑「无超时裸抽 + 生产路径」）：26 个 PDF **全部抽取成功**，裸跑 0.5–20.9 s（34.4 MiB/454 页 6.3 s；28.9 MiB/383 页 5.8 s；17.9 MiB/78 页 18.4 s；生产路径 20.9 s 最慢；9.5 MiB/180 页 0.5 s），`prod_retry=false`；**无一加密、无一纯扫描、无一字体缺 ToUnicode**；汇总 `# files=30 raw_total_s=148.4 raw_over_40s=0 prod_retry=0`（`logs2\extract-probe-before.tsv`）。
+- **根因改判为「排队/背压」**：
+  1. 提取槽位 `extraction_concurrency()` = `cores.saturating_sub(2).clamp(2,4)` = 4；`SlotPool::acquire` 等 `SLOT_WAIT_TIMEOUT = 30 s`，等不到即 `warn_slot_saturation` 并记 retry——**0 字节文本 1 ms 就能读完，却排在 34 MiB PDF 后面被饿死**，这是它留下 retry 的原因；
+  2. 旧排序键 `(is_image, Reverse(modified), size)` 让刚下载的大 PDF 压在几 KB 旧笔记前面；
+  3. 拿到槽位后才计时，`extraction_timeout_for` = PDF 45 s + 每 5 MiB 加 2 s（上限 120 s）；裸跑 5–20 s 的文件在 4 并发 + `crawl_mode=balanced` 节流 + 全盘遍历的 page-cache 压力下，墙钟被放大到超时线以上。**本轮现场复现**：机器上同时跑 release 编译时，同一个 10 MiB PDF 在隔离夹具里报 `Text extraction timed out after 47s; leaving pending`。
+- **修复**：
+  - `extract/pdf.rs`：`extract_pdf()` 保留无预算版本给测量与测试；生产走 `extract_pdf_with_budget(path, max_bytes, budget)`，循环内三重早停（`MAX_PDF_PAGES = 800` 页上限、字节上限、`budget` 时间），停止时追加 `\n... [read N of M pages: <what stopped it>]` 并带回 `truncated` / `pages_read`。
+  - **连带 bug**：原 `is_scanned = page_count > 0 && full_text.trim().len() < 50`，预算早停时 `full_text` 为空会被误判成扫描件；改为 `&& !truncated`（「没读完」不等于「是扫描件」）。
+  - `extract/mod.rs`：新增 `ExtractSkip { TooLarge, Encrypted, Scanned, Timeout, Busy, ParseError }`（`as_str()` → `too_large` / `encrypted` / `scanned` / `timeout` / `busy` / `parse_error`）与 `ExtractOutcome`；`extract_document_tracked` 返回 `(Option<DocumentExtract>, Option<ExtractSkip>)`，PDF 分支用 `timeout.mul_f32(0.75)` 作读页预算，`truncated` 时用 `crate::crashlog::info` 记 `pdf read stopped early: N of M pages`；0 字节文件直接返回「无文本」而不是 `parse_error`。
+  - `indexer/mod.rs` + `content.rs`：`read_text_content_checked` 返回三元组 `(text, retry, skip)`；`retry_paths` 从 `HashSet` 改为 `HashMap<PathBuf, Option<&'static str>>`，**放弃重试时把原因写进 `content_skip`**，并把 `given_up_reasons` 汇总进日志（`N file(s) left pending for retry …, M given up on after 3 attempts (2 timeout, 1 too_large)`）；抽取成功时 `clear_content_skip`。
+  - `indexer/mod.rs` 排序：`extract_sort_key = (is_image, size/1 MiB, Reverse(modified), size)`——文本先于图片、1 MiB 分桶内仍最新优先、跨桶小文件先行；单测 `crawl_orders_text_first_then_small_then_newest` 用「最新且 5 MiB」的作业断言它排在 3 个小文件之后（旧键下它排第一）。
+  - `metadata_db.rs`：migration 增 `ALTER TABLE nodes ADD COLUMN content_skip TEXT`；新增 `set_content_skip`（`WHERE content_skip IS NULL OR content_skip <> ?2` 守护，避免每轮 crawl 白写 2.3 万行）、`clear_content_skip`、`content_skips()`。
+- **验证**：
+  - 单测 `pdf_budget_stops_early_and_names_the_limit`（budget=0 → `truncated`、`pages_read=0`、文本含 `read 0 of 3 pages: time budget`、`!is_scanned`）、`pdf_without_budget_reads_every_page`；全量 lib `logs2\full-test-lc25.log` **638 passed / 0 failed / 14 ignored**（基线 634，+4）。
+  - 隔离夹具（`kensaku-notes\lc25-skip-fixture`，5 个文件：60 MiB 假 PDF、1 KB `.md`、0 字节 `.txt`、内容不是 PDF 的 `broken.pdf`、9.6 MiB 真 PDF），用本轮重编的 CLI 跑一次 `index`（`logs2\lc25-fixture-crawl4.log`，EXIT=0），`metadata.db` 实测：`huge.pdf → too_large`、`broken.pdf → parse_error`、`plain.md → (none)`、`empty.txt → (none)`、`real.pdf → (none)`，五行 `content_pending=0`、`retry_count=0`。
+  - user-data 复跑：`scan: walk finished with 24868 entries in 49.9s` → `metadata pass … 0 pending, 4 queued for extraction` → `extraction finished 4 file(s) in 0.9s (4 with text)` → `crawl finished in 53.6s`。复跑后普查（`logs2\lc25-census.txt`）：**`content_pending` 1 → 0**、`retry_count>0` 仍 30（历史累加、成功不清零）、`content_skip` 全表 `(none)`。抽查这 30 个里的 4 个，内容层确实在索引里：`byd2024.pdf`（`search byd2024` → Both 1.348）、`600000_2025.pdf`（`比亚迪` / `净资产收益率` → Content）、`600048_2020.pdf`、`600048_2024.pdf`（`中信证券` → Content）——**这 30 个不是内容缺失，而是重试计数留下的历史痕迹**。
+- **未覆盖**：「第 3 次放弃 → 写 `content_skip = timeout`」这条运行时路径本轮没有被自然触发（夹具里的 `real.pdf` 在机器空闲后第一次 crawl 就成功了）；该分支由代码与 `ExtractSkip` 枚举保证，`too_large` / `parse_error` 两条已有夹具实测，`timeout` 仅单测与代码层覆盖。
+
+### LC-25-4 release 构建、启动冒烟与登录自启
+
+- **改动文件**：无源码改动（纯构建与运行时取证）。
+- **构建**：`bun run build`（`logs2\fe-dist-lc25.log`，EXIT=0）→ `cargo build --release --bin kensaku`（`logs2\build-release-lc25.log`，**EXIT=0，41m26s**，4 job 并行）。产物 `E:\My_New\Sampan-Pro\kensaku-build\target-msvc\release\kensaku.exe`，**41 558 528 B**（21:43:28），SHA256 `2DF7EB76D50258386B88F9E7067957E893FB3BCCDDAA3414FDD3A711943CCAA0`。debug 三件套同步重编：`kensaku.exe` 20:54、`kensaku-cli.exe` / `kensaku-daemon.exe` 21:48。
+- **启动冒烟**（release exe，`KENSAKU_DATA_DIR=…\user-data`）：窗口 `Kensaku` 1402×1016 出现、无 console 窗口、`is_focused=true`；索引 `walk finished with 24869 entries in 17.9s` → `metadata pass 0.4s (0 new, 0 pending, 0 queued)` → `crawl finished … 18.6s`；搜索 `byd2024` → **5 条结果**，首卡 `byd2024.pdf 9.6 MB`，底栏 `24,869 个文件`（`gui-test\snap-lc25-release-search2.json`）。
+- **登录自启**：在 release GUI 的设置页用 `TogglePattern` 打开「登录时启动」，注册表随即出现 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` → `kensaku = "E:\My_New\Sampan-Pro\kensaku-build\target-msvc\release\kensaku.exe" --autostart`（`logs2\lc25-autostart-toggle2.log`，`delivered_verified`，`states=["checked"]`）。随后用该命令行启动模拟登录：进程存活、`list-windows` 返回**空数组（无任何窗口）**、`GetForegroundWindow()` 在启动前后**同一 hwnd/pid，焦点未被抢**。再切回关闭：值被删除，Run 键里不再有 kensaku（`logs2\lc25-autostart-off.log`，`delivered_verified`）。
+- **边界**：托盘图标本体在 UIA 树里看不到，只能证明「进程存活 + 零窗口 + 未抢焦点」；「真实登录会话」用 Run 键同款命令行 + 重启外推，不是真的注销重登。debug 构建在 `cfg!(debug_assertions)` 下 `set_autostart` 直接返回，故自启只能在 release 上验证。
+
+### 回滚
+
+`git revert 29e7dd8`（单个提交，含上述四段）。逐段回滚：`git checkout 437e209 -- <文件>`。数据层无需回滚：`content_skip` 为新列，旧版本代码忽略该列；`retry_count` 语义未变。
+
 ### 重放顺序（补充）
 
-`… → 92b5618 → (LC-21 台账) → ac7fa49 (LC-22) → 88f5a66 (LC-23/LC-24-A/LC-24-B 代码) → eeab61f (LC-23/24 台账) → 576768d (LC-24-C 代码) → <LC-24-C 台账>`
+`… → 92b5618 → (LC-21 台账) → ac7fa49 (LC-22) → 88f5a66 (LC-23/LC-24-A/LC-24-B 代码) → eeab61f (LC-23/24 台账) → 576768d (LC-24-C 代码) → 437e209 (LC-24-C 台账) → 29e7dd8 (LC-25 代码) → LC-25 台账提交（`docs: LC-25 ledger entry`）`
 
 ### 重放顺序（rebase / cherry-pick 链）
 
