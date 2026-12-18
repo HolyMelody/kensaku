@@ -1,10 +1,11 @@
-import { useEffect, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useTranslation } from "react-i18next";
 import { X } from "lucide-react";
 import { TypeTile } from "./TypeTile";
 import { displayParent } from "../lib/format";
 import { isThumbImage } from "../lib/thumbnails";
+import { useModalFocus } from "../lib/modalFocus";
 import type { SearchResult } from "../types";
 
 /* Quick look (Space). Shows the file's preview at a readable size: the
@@ -31,6 +32,13 @@ export function PreviewDialog({
   onClose: () => void;
 }) {
   const { t } = useTranslation("details");
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  useModalFocus(dialogRef);
+  // One id per instance keeps the dialog's description stable across renders
+  // without depending on the file name (which is not a valid id). React's own
+  // id contains punctuation, which is legal in HTML but awkward in selectors,
+  // so only the alphanumerics are kept.
+  const describedBy = `preview-${useId().replace(/[^A-Za-z0-9_-]/g, "")}`;
   const [src, setSrc] = useState<string | null>(null);
   const [text, setText] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -68,11 +76,24 @@ export function PreviewDialog({
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape" || e.key === " ") {
+      /* Focus now starts inside the dialog, so Space/Enter land on its buttons
+         first. Only treat them as the dialog shortcuts while focus is not on a
+         control, otherwise Enter on "Close" would also open the file. */
+      const onControl = Boolean(
+        (e.target as HTMLElement | null)?.closest?.(
+          'button, a[href], input, select, textarea, [role="button"]',
+        ),
+      );
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onClose();
+        return;
+      }
+      if (e.key === " " && !onControl) {
         e.preventDefault();
         onClose();
       }
-      if (e.key === "Enter") {
+      if (e.key === "Enter" && !onControl) {
         e.preventDefault();
         onOpen();
       }
@@ -88,11 +109,19 @@ export function PreviewDialog({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div role="dialog" aria-modal="true" aria-label={t("preview.title")} className="elevated overlay-in flex max-h-full w-full max-w-3xl flex-col overflow-hidden rounded-sheet">
+      <div
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-label={t("preview.title")}
+        aria-describedby={`${describedBy}-file ${describedBy}-path`}
+        tabIndex={-1}
+        className="elevated overlay-in flex max-h-full w-full max-w-3xl flex-col overflow-hidden rounded-sheet"
+      >
         <div className="flex items-center justify-between gap-4 px-6 pb-4 pt-5">
           <div className="min-w-0">
-            <p className="t-lead truncate font-medium text-fg">{result.filename}</p>
-            <p className="truncate text-[12px] text-subtle">{displayParent(result.path)}</p>
+            <p id={`${describedBy}-file`} className="t-lead truncate font-medium text-fg">{result.filename}</p>
+            <p id={`${describedBy}-path`} className="truncate text-[12px] text-subtle">{displayParent(result.path)}</p>
           </div>
           <div className="flex shrink-0 items-center gap-2">
             <button type="button" onClick={onOpen} className="btn btn-primary h-8 px-4">

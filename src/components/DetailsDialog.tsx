@@ -1,8 +1,9 @@
-import { useEffect } from "react";
+import { useEffect, useId, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import type { TFunction } from "i18next";
 import { SearchResult } from "../types";
 import { formatBytes, formatDateTime, formatRelativeTime } from "../lib/format";
+import { useModalFocus } from "../lib/modalFocus";
 
 /**
  * "How we found it" view. Opened from the right-click menu, never inline.
@@ -17,6 +18,9 @@ export function DetailsDialog({
 }) {
   const { t, i18n } = useTranslation("details");
   const { t: tCommon } = useTranslation("common");
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  useModalFocus(dialogRef);
+  const describedBy = `details-${useId().replace(/[^A-Za-z0-9_-]/g, "")}`;
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
@@ -49,12 +53,15 @@ export function DetailsDialog({
       }}
     >
       <div
+        ref={dialogRef}
         role="dialog"
         aria-modal="true"
         aria-label={t("title")}
+        aria-describedby={`${describedBy}-file`}
+        tabIndex={-1}
         className="elevated overlay-in w-full max-w-[440px] rounded-sheet p-6"
       >
-        <p className="t-title break-words text-fg">{result.filename}</p>
+        <p id={`${describedBy}-file`} className="t-title break-words text-fg">{result.filename}</p>
         <dl className="mt-6 divide-y divide-line">
           {rows.map(([label, value]) => (
             <div key={label} className="flex items-baseline justify-between gap-6 py-2.5">

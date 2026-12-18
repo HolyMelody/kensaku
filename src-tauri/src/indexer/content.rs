@@ -1846,10 +1846,18 @@ pub fn read_text_content(path: &Path, max_bytes: u64) -> Option<String> {
 }
 
 /// [`read_text_content`] plus whether the read was incomplete and should be
-/// retried (timeout, busy, or OCR that could not run yet).
-pub fn read_text_content_checked(path: &Path, max_bytes: u64) -> (Option<String>, bool) {
-    let (document, retry) = crate::indexer::extract::extract_document_checked(path, max_bytes);
-    (document.map(|doc| doc.text), retry)
+/// retried (timeout, busy, or OCR that could not run yet), and — when the file
+/// has no text — why (`too_large`, `encrypted`, `scanned`, `parse_error`, …).
+pub fn read_text_content_checked(
+    path: &Path,
+    max_bytes: u64,
+) -> (Option<String>, bool, Option<&'static str>) {
+    let outcome = crate::indexer::extract::extract_document_outcome(path, max_bytes);
+    (
+        outcome.document.map(|doc| doc.text),
+        outcome.retry,
+        outcome.skip.map(|skip| skip.as_str()),
+    )
 }
 
 /// Defuses QueryParser metacharacters in user-supplied text.

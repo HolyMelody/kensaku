@@ -110,9 +110,23 @@ fn marks_first_scan_done(is_setup_complete: bool, first_scan_done: bool, cancell
     is_setup_complete && !first_scan_done && !cancelled
 }
 
-/// Crawl order: text before images, newest first within each class, then size.
-fn extract_sort_key(job: &ExtractJob) -> (bool, Reverse<u64>, u64) {
-    (job.is_image, Reverse(job.modified), job.size)
+/// Crawl order: text before images, small files before large ones, newest
+/// first inside a size bucket.
+///
+/// Size leads (after the text/image split) because extraction slots are a
+/// global resource: with "newest first" a just-copied 34 MiB annual report sits
+/// ahead of every 2 KB note, and the notes then wait out `SLOT_WAIT_TIMEOUT`
+/// behind four long PDFs and are marked pending for a crawl they never started.
+/// Bucketing keeps the "just saved is searchable first" promise for ordinary
+/// documents without letting one huge file hold the queue.
+fn extract_sort_key(job: &ExtractJob) -> (bool, u64, Reverse<u64>, u64) {
+    const SIZE_BUCKET_BYTES: u64 = 1024 * 1024;
+    (
+        job.is_image,
+        job.size / SIZE_BUCKET_BYTES,
+        Reverse(job.modified),
+        job.size,
+    )
 }
 
 /// A file that has been extracted, together with any semantic vectors.
@@ -139,6 +153,9 @@ struct ExtractedWork {
     /// Extraction did not finish (timeout, busy, OCR not runnable yet): keep
     /// the file pending and try again next crawl.
     retry: bool,
+    /// Why the file has no text when it is not going to be retried, e.g.
+    /// `too_large`, `encrypted`, `scanned`, `parse_error`.
+    skip_reason: Option<&'static str>,
 }
 
 /// How many crawls a file may fail extraction on before it is left alone
@@ -1164,7 +1181,7 @@ impl IndexerManager {
             // Files whose extraction did not finish this crawl. They keep (or
             // gain) the pending flag so the next crawl retries them; before,
             // a timed-out or OCR-less image was recorded as "no text" forever.
-            let mut retry_paths: HashSet<PathBuf> = HashSet::new();
+            let mut retry_paths: HashMap<PathBuf, Option<&'static str>> = HashMap::new();
             let mut units_added = 0usize;
             // Nodes that produced a completed extraction this crawl. Only these
             // lose their old semantic rows; a file skipped by a cancel or pause
@@ -1231,7 +1248,7 @@ impl IndexerManager {
                         // The configured text cap (`content_max_text_bytes`),
                         // not a fixed 1 MB: a hard-coded limit here made the
                         // "deep" content setting unable to go past 1 MB.
-                        let (content, retry) = read_text_content_checked(
+                        let (content, retry, skip_reason) = read_text_content_checked(
                             &job.path,
                             crate::indexer::extract::content_max_text_bytes() as u64,
                         );
@@ -1295,6 +1312,7 @@ impl IndexerManager {
                             image_phash,
                             phash_needs_refresh: job.phash_needs_refresh,
                             retry,
+                            skip_reason,
                         });
                     });
                 });
@@ -1368,9 +1386,20 @@ impl IndexerManager {
                     }
 
                     if work.retry {
-                        retry_paths.insert(work.path.clone());
-                    } else if pending_images.contains(&work.path) && work.content.is_some() {
-                        extracted_paths.insert(work.path.clone());
+                        retry_paths.insert(work.path.clone(), work.skip_reason);
+                    } else {
+                        if pending_images.contains(&work.path) && work.content.is_some() {
+                            extracted_paths.insert(work.path.clone());
+                        }
+                        // Keep the "why is there no text" record in step with the
+                        // file: set it when extraction had a reason to give up,
+                        // clear it once text finally arrived.
+                        if let Some(db) = db_handle.as_ref() {
+                            let _ = match work.skip_reason {
+                                Some(reason) => db.set_content_skip(&work.path, reason),
+                                None => db.clear_content_skip(&work.path),
+                            };
+                        }
                     }
 
                     // Only replace the old semantic units when the new rows all
@@ -1499,7 +1528,7 @@ impl IndexerManager {
             // better than nothing) and they stay pending for the next crawl.
             let ocr_on = crate::indexer::extract::ocr_enabled();
             for path in &pending_images {
-                if retry_paths.contains(path) {
+                if retry_paths.contains_key(path) {
                     continue;
                 }
                 if !extracted_paths.contains(path)
@@ -1517,7 +1546,8 @@ impl IndexerManager {
             // until it changes on disk or OCR settings change, which is what
             // resets the counter.
             let mut given_up = 0usize;
-            for path in &retry_paths {
+            let mut given_up_reasons: HashMap<&'static str, usize> = HashMap::new();
+            for (path, reason) in &retry_paths {
                 let keep_trying = metadata
                     .read()
                     .db()
@@ -1530,14 +1560,30 @@ impl IndexerManager {
                     metadata.write().set_content_pending(path);
                 } else {
                     given_up += 1;
+                    // The file will not be visited again until it changes, so
+                    // the reason is written down now instead of leaving an entry
+                    // nobody can explain.
+                    let reason = reason.unwrap_or("timeout");
+                    *given_up_reasons.entry(reason).or_default() += 1;
+                    if let Some(db) = metadata.read().db() {
+                        let _ = db.set_content_skip(path, reason);
+                    }
                 }
             }
             if !retry_paths.is_empty() {
+                let mut reasons: Vec<String> = given_up_reasons
+                    .iter()
+                    .map(|(reason, count)| format!("{count} {reason}"))
+                    .collect();
+                reasons.sort();
                 crate::say!(
                     "[Kensaku Indexer] {} file(s) left pending for retry (timeout or busy){}",
                     retry_paths.len() - given_up,
                     if given_up > 0 {
-                        format!(", {given_up} given up on after {MAX_EXTRACTION_ATTEMPTS} attempts")
+                        format!(
+                            ", {given_up} given up on after {MAX_EXTRACTION_ATTEMPTS} attempts ({})",
+                            reasons.join(", ")
+                        )
                     } else {
                         String::new()
                     }
@@ -2916,7 +2962,7 @@ mod tests {
     }
 
     #[test]
-    fn crawl_orders_text_first_then_newest_then_smallest() {
+    fn crawl_orders_text_first_then_small_then_newest() {
         let job = |path: &str, modified: u64, size: u64, is_image: bool| ExtractJob {
             node_id: 0,
             path: PathBuf::from(path),
@@ -2931,12 +2977,22 @@ mod tests {
             job("/old-text", 10, 10, false),
             job("/new-text", 20, 50, false),
             job("/new-small-text", 20, 5, false),
+            // Newest and biggest: it must not jump the queue. Four slots busy
+            // with files like this one is exactly how a 2 KB note ended up
+            // "pending" without ever being read.
+            job("/new-big-text", 30, 5 * 1024 * 1024, false),
         ];
         jobs.sort_unstable_by_key(extract_sort_key);
         let order: Vec<&str> = jobs.iter().map(|job| job.path.to_str().unwrap()).collect();
         assert_eq!(
             order,
-            vec!["/new-small-text", "/new-text", "/old-text", "/old-image"]
+            vec![
+                "/new-small-text",
+                "/new-text",
+                "/old-text",
+                "/new-big-text",
+                "/old-image"
+            ]
         );
     }
 

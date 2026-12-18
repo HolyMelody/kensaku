@@ -1,10 +1,16 @@
 use lopdf::Document;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
 pub struct PdfExtractResult {
     pub text: String,
     pub page_count: usize,
+    /// Pages whose text layer was actually read. Below `page_count` when a
+    /// budget stopped the read early.
+    pub pages_read: usize,
+    /// True when the page or time budget stopped the read before the last page.
+    pub truncated: bool,
     pub is_encrypted: bool,
     pub is_scanned: bool,
     /// The PDF looked scanned but no OCR engine could run, so the text is a
@@ -12,7 +18,37 @@ pub struct PdfExtractResult {
     pub ocr_unavailable: bool,
 }
 
+/// Hard ceiling on pages read from one PDF, independent of the time budget.
+/// A 900-page scan is not a document anyone searches inside; reading it would
+/// only spend the whole crawl budget on one file.
+const MAX_PDF_PAGES: usize = 800;
+
+/// Reads a PDF with no time budget. Kept for callers that measure or test the
+/// real cost of a document; the indexer uses [`extract_pdf_with_budget`].
 pub fn extract_pdf(path: &Path, max_bytes: usize) -> Option<PdfExtractResult> {
+    extract_pdf_inner(path, max_bytes, None)
+}
+
+/// Reads a PDF, stopping at `budget` wall clock.
+///
+/// Without a budget a 300-page annual report can outlast the caller's
+/// per-file timeout: the caller gives up, the worker keeps the extraction slot
+/// (and the memory) for another minute, and the file comes back as "pending"
+/// on every crawl. Stopping inside the budget returns the pages read so far,
+/// which is what the index should hold anyway.
+pub fn extract_pdf_with_budget(
+    path: &Path,
+    max_bytes: usize,
+    budget: Duration,
+) -> Option<PdfExtractResult> {
+    extract_pdf_inner(path, max_bytes, Some(budget))
+}
+
+fn extract_pdf_inner(
+    path: &Path,
+    max_bytes: usize,
+    budget: Option<Duration>,
+) -> Option<PdfExtractResult> {
     let path_buf = path.to_path_buf();
     let res = std::panic::catch_unwind(move || {
         let doc = match Document::load(&path_buf) {
@@ -27,6 +63,8 @@ pub fn extract_pdf(path: &Path, max_bytes: usize) -> Option<PdfExtractResult> {
             return Some(PdfExtractResult {
                 text: "[Encrypted PDF: Password Protected]".to_string(),
                 page_count: 0,
+                pages_read: 0,
+                truncated: false,
                 is_encrypted: true,
                 is_scanned: false,
                 ocr_unavailable: false,
@@ -36,10 +74,26 @@ pub fn extract_pdf(path: &Path, max_bytes: usize) -> Option<PdfExtractResult> {
         let pages = doc.get_pages();
         let page_count = pages.len();
         let mut full_text = String::new();
+        let started = Instant::now();
+        let mut pages_read = 0usize;
+        let mut truncated = false;
+        let mut stopped_by = "";
 
         for page_num in pages.keys() {
             if full_text.len() >= max_bytes {
                 full_text.push_str("\n... [content truncated at limit]");
+                truncated = true;
+                stopped_by = "content limit";
+                break;
+            }
+            if pages_read >= MAX_PDF_PAGES {
+                truncated = true;
+                stopped_by = "page limit";
+                break;
+            }
+            if budget.is_some_and(|budget| started.elapsed() >= budget) {
+                truncated = true;
+                stopped_by = "time budget";
                 break;
             }
             if let Ok(page_text) = doc.extract_text(&[*page_num]) {
@@ -51,12 +105,22 @@ pub fn extract_pdf(path: &Path, max_bytes: usize) -> Option<PdfExtractResult> {
                     full_text.push_str(trimmed);
                 }
             }
+            pages_read += 1;
+        }
+
+        // Name what stopped the read, so "why does this 300-page report only
+        // have text up to page 40" is answerable from the indexed text itself.
+        if truncated && !stopped_by.is_empty() && stopped_by != "content limit" {
+            full_text.push_str(&format!(
+                "\n... [read {pages_read} of {page_count} pages: {stopped_by}]"
+            ));
         }
 
         // Fewer than 50 characters of real text across the whole document
         // means scanned pages (often with a stamped page number or a scanner
-        // banner, which is why this is not "exactly empty").
-        let is_scanned = page_count > 0 && full_text.trim().len() < 50;
+        // banner, which is why this is not "exactly empty"). A read stopped by
+        // a budget is *not* evidence of a scan: it has simply not looked yet.
+        let is_scanned = page_count > 0 && !truncated && full_text.trim().len() < 50;
         let mut ocr_unavailable = false;
         // A single huge page can exceed the cap on its own (the per-page
         // check only fires between pages); the assembled text is truncated
@@ -88,6 +152,8 @@ pub fn extract_pdf(path: &Path, max_bytes: usize) -> Option<PdfExtractResult> {
         Some(PdfExtractResult {
             text,
             page_count,
+            pages_read,
+            truncated,
             is_encrypted: false,
             is_scanned,
             ocr_unavailable,
@@ -304,6 +370,41 @@ mod tests {
         let fx = pdf_fixture("pdf-banner", &["Page 3"]);
         let result = extract_pdf(&fx.0, 1_000_000).expect("pdf extracts");
         assert!(result.is_scanned);
+    }
+
+    /// A 300-page annual report can outlast the caller's per-file timeout. The
+    /// budgeted read must stop by itself, return the pages it did read, and say
+    /// which limit stopped it — instead of being abandoned mid-parse and left
+    /// pending on every crawl.
+    #[test]
+    fn pdf_budget_stops_early_and_names_the_limit() {
+        let fx = pdf_fixture(
+            "pdf-budget",
+            &["alpha words to make the page real", "beta words follow", "gamma closes"],
+        );
+        let result = extract_pdf_with_budget(&fx.0, 1_000_000, Duration::ZERO)
+            .expect("budgeted read still returns a result");
+        assert!(result.truncated, "a zero budget must report truncation");
+        assert_eq!(result.pages_read, 0);
+        assert_eq!(result.page_count, 3);
+        assert!(
+            result.text.contains("read 0 of 3 pages: time budget"),
+            "the limit must be named: {:?}",
+            result.text
+        );
+        // A budget-stopped read is not evidence that the PDF is a scan.
+        assert!(!result.is_scanned);
+    }
+
+    #[test]
+    fn pdf_without_budget_reads_every_page() {
+        let fx = pdf_fixture(
+            "pdf-full",
+            &["alpha words to make the page real", "beta words follow"],
+        );
+        let result = extract_pdf(&fx.0, 1_000_000).expect("pdf extracts");
+        assert_eq!(result.pages_read, 2);
+        assert!(!result.truncated);
     }
 
     #[test]

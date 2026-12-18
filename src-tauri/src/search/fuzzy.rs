@@ -66,30 +66,61 @@ pub fn compute_char_mask(text: &str) -> u64 {
     mask
 }
 
+/// Score of a hit that only survived through the one-edit fallback. Kept at
+/// zero so a typo hit always sorts below a subsequence hit of the same tier.
+const TYPO_SCORE: u32 = 0;
+
 /// Scores one entry for a parsed pattern. Callers provide the matcher and
 /// scratch buffers so parallel workers can keep their own state.
+///
+/// `typo_needle` is the lowercased needle of a single positive atom, or
+/// `None` when the pattern has several atoms or a negative one; it enables the
+/// one-edit fallback described in [`typo_match`].
+#[allow(clippy::too_many_arguments)]
 fn score_entry(
     pattern: &Pattern,
     matcher: &mut Matcher,
     char_buf: &mut Vec<char>,
     indices: &mut Vec<u32>,
+    typo_buf: &mut Vec<char>,
     entry: &FileEntry,
     query_mask: u64,
     match_path: bool,
+    typo_needle: Option<&[char]>,
 ) -> Option<u32> {
     // Char-bloom prefilter: 64-bit letter mask per name.
     if !match_path && (entry.char_bloom & query_mask) != query_mask {
         return None;
     }
     let path_str = entry.path.to_string_lossy();
-    let path_score = tight_match(pattern, Utf32Str::new(&path_str, char_buf), matcher, indices)?;
-    let mut final_score = path_score;
-    if let Some(name_score) = tight_match(
+    let mut final_score = match tight_match(
+        pattern,
+        Utf32Str::new(&path_str, char_buf),
+        matcher,
+        indices,
+    ) {
+        Some(score) => score,
+        None => {
+            let needle = typo_needle?;
+            if !typo_match(needle, &path_str, typo_buf) {
+                return None;
+            }
+            TYPO_SCORE
+        }
+    };
+    let name_score = match tight_match(
         pattern,
         Utf32Str::new(&entry.name, char_buf),
         matcher,
         indices,
     ) {
+        Some(score) => Some(score),
+        None if typo_needle.is_some_and(|needle| typo_match(needle, &entry.name, typo_buf)) => {
+            Some(TYPO_SCORE)
+        }
+        None => None,
+    };
+    if let Some(name_score) = name_score {
         final_score += name_score * 2;
     }
     Some(final_score)
@@ -146,6 +177,105 @@ fn tight_match(
     Some(total)
 }
 
+/// Shortest needle (in characters) the one-edit fallback will look at.
+///
+/// A single edit on a two- or three-letter query is not a typo, it is a
+/// different query: `mz` is one substitution away from `ma`, `nz`, `mzz` … and
+/// every one of those is a real file name, so widening there would undo the
+/// tightness gate. Four characters is the point where "one letter wrong" is
+/// still recognisably the same word (`carg`/`cargo`, `recive`/`receive`).
+const MIN_TYPO_NEEDLE_CHARS: usize = 4;
+
+/// True when `needle` and `window` (both lowercased) are at most one edit
+/// apart under optimal string alignment: one substitution, one insertion, one
+/// deletion, or one adjacent transposition.
+///
+/// The matching tier above this one is a *subsequence* matcher, which cannot
+/// express a transposition: `recieve` is not a subsequence of `receive`
+/// because the `i`/`e` pair is swapped, so the letters never appear in query
+/// order. Transposed letters are the most common typing mistake, so this
+/// fallback exists to keep "one letter wrong still finds the file" true.
+fn within_one_edit(needle: &[char], window: &[char]) -> bool {
+    let (n, m) = (needle.len(), window.len());
+    if n.abs_diff(m) > 1 {
+        return false;
+    }
+    // Length of the common prefix.
+    let mut k = 0;
+    let shared = n.min(m);
+    while k < shared && needle[k] == window[k] {
+        k += 1;
+    }
+    if n == m {
+        if k == n {
+            return true; // identical
+        }
+        // One substitution, or one adjacent transposition further along.
+        if needle[k + 1..] == window[k + 1..] {
+            return true;
+        }
+        k + 1 < n
+            && needle[k] == window[k + 1]
+            && needle[k + 1] == window[k]
+            && needle[k + 2..] == window[k + 2..]
+    } else if n > m {
+        // The needle repeats a letter the haystack does not have.
+        needle[k + 1..] == window[k..]
+    } else {
+        // The haystack has one extra letter inside the window.
+        needle[k..] == window[k + 1..]
+    }
+}
+
+/// Returns true when `needle` (lowercased) is within one edit of any substring
+/// of `haystack` whose length is within one character of the needle.
+///
+/// This is the tier that makes a real spelling mistake still find the file.
+/// It costs one lowercase copy of the haystack per entry, so it only runs for
+/// candidates that already passed the char-bloom prefilter and failed the
+/// subsequence matcher.
+fn typo_match(needle: &[char], haystack: &str, buf: &mut Vec<char>) -> bool {
+    if needle.len() < MIN_TYPO_NEEDLE_CHARS {
+        return false;
+    }
+    buf.clear();
+    buf.extend(haystack.chars().flat_map(char::to_lowercase));
+    let hay = buf.as_slice();
+    if hay.len() + 1 < needle.len() {
+        return false;
+    }
+    for len in [needle.len() - 1, needle.len(), needle.len() + 1] {
+        if len == 0 || len > hay.len() {
+            continue;
+        }
+        for start in 0..=hay.len() - len {
+            if within_one_edit(needle, &hay[start..start + len]) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Extracts the needle for the one-edit fallback: only a pattern with exactly
+/// one positive atom qualifies, because the fallback knows nothing about
+/// multi-atom AND semantics or negation.
+fn typo_needle(pattern: &Pattern) -> Option<Vec<char>> {
+    if pattern.atoms.len() != 1 {
+        return None;
+    }
+    let atom = &pattern.atoms[0];
+    if atom.negative {
+        return None;
+    }
+    let needle: Vec<char> = atom
+        .needle_text()
+        .chars()
+        .flat_map(char::to_lowercase)
+        .collect();
+    (needle.len() >= MIN_TYPO_NEEDLE_CHARS).then_some(needle)
+}
+
 pub struct FuzzySearcher {
     matcher: Matcher,
 }
@@ -178,6 +308,8 @@ impl FuzzySearcher {
         let pattern = Pattern::parse(trimmed, CaseMatching::Ignore, Normalization::Smart);
         let query_mask = compute_char_mask(trimmed);
         let match_path = trimmed.contains('/') || trimmed.contains('\\');
+        let typo = typo_needle(&pattern);
+        let typo_needle = typo.as_deref();
 
         // Large candidate sets (1M-file corpora) are scored across the rayon
         // pool; small ones stay sequential so a keystroke never pays
@@ -194,18 +326,21 @@ impl FuzzySearcher {
                                 Matcher::new(Config::DEFAULT.match_paths()),
                                 Vec::new(),
                                 Vec::new(),
+                                Vec::new(),
                             )
                         },
-                        |(matcher, char_buf, indices), &orig_idx| {
+                        |(matcher, char_buf, indices, typo_buf), &orig_idx| {
                             all_entries.get(orig_idx).and_then(|entry| {
                                 score_entry(
                                     &pattern,
                                     matcher,
                                     char_buf,
                                     indices,
+                                    typo_buf,
                                     entry,
                                     query_mask,
                                     match_path,
+                                    typo_needle,
                                 )
                                 .map(|score| (orig_idx, score))
                             })
@@ -217,6 +352,7 @@ impl FuzzySearcher {
         } else {
             let mut char_buf = Vec::new();
             let mut indices = Vec::new();
+            let mut typo_buf = Vec::new();
             let mut scored = Vec::new();
             for &orig_idx in candidate_indices {
                 let Some(entry) = all_entries.get(orig_idx) else {
@@ -227,9 +363,11 @@ impl FuzzySearcher {
                     &mut self.matcher,
                     &mut char_buf,
                     &mut indices,
+                    &mut typo_buf,
                     entry,
                     query_mask,
                     match_path,
+                    typo_needle,
                 ) {
                     scored.push((orig_idx, score));
                 }
@@ -394,15 +532,19 @@ mod tests {
     fn near_typo_still_matches_a_dropped_or_repeated_letter() {
         // The tier exists for typos: one dropped letter keeps the matched
         // characters within the allowed span, so these still match.
-        let entries: Vec<FileEntry> = ["settings.json", "receive.rs", "Cargo.toml"]
-            .into_iter()
-            .map(entry)
-            .collect();
+        let entries: Vec<FileEntry> = [
+            "settings.json",
+            "receive.rs",
+            "Cargo.toml",
+            "recipient.md",
+        ]
+        .into_iter()
+        .map(entry)
+        .collect();
         let candidates: Vec<usize> = (0..entries.len()).collect();
         let mut searcher = FuzzySearcher::new();
         for (query, expected) in [
             ("setings", "settings.json"),
-            ("recive", "receive.rs"),
             ("carg", "Cargo.toml"),
         ] {
             let results = searcher.search(query, &entries, &candidates, 50);
@@ -415,6 +557,71 @@ mod tests {
                 "query {query:?} should still match {expected}, got {names:?}"
             );
         }
+    }
+
+    /// Every single-letter mistake a reader actually makes on `receive`:
+    /// swapped neighbours (`recieve`), a dropped vowel (`recive`, `receve`)
+    /// and a repeated letter (`receieve`). A subsequence matcher can only see
+    /// the first, third and fourth letters in order; the swap breaks the
+    /// order, and the repeat makes the query longer than the word. Both need
+    /// the one-edit fallback, otherwise "one letter wrong still finds the
+    /// file" would be false for the most common typo of all.
+    #[test]
+    fn single_letter_mistakes_on_a_real_word_still_match() {
+        let entries: Vec<FileEntry> = [
+            "receive.rs",
+            "recipient.md",
+            "settings.json",
+            "Cargo.toml",
+        ]
+        .into_iter()
+        .map(entry)
+        .collect();
+        let candidates: Vec<usize> = (0..entries.len()).collect();
+        let mut searcher = FuzzySearcher::new();
+        for query in ["recieve", "recive", "receve", "receieve"] {
+            let results = searcher.search(query, &entries, &candidates, 50);
+            let names: Vec<&str> = results
+                .iter()
+                .map(|&(idx, _)| entries[idx].name.as_str())
+                .collect();
+            assert!(
+                names.contains(&"receive.rs"),
+                "typo {query:?} should still find receive.rs, got {names:?}"
+            );
+            assert!(
+                !names.contains(&"Cargo.toml") && !names.contains(&"settings.json"),
+                "typo {query:?} must not spill onto unrelated names, got {names:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn one_edit_fallback_never_widens_short_queries() {
+        // `mz` is one substitution away from `ma`, `nz`, `mzz` … Every edit of a
+        // two-letter query is itself a file name, so the fallback starts at four
+        // characters and short queries keep the subsequence-only behaviour.
+        let entries: Vec<FileEntry> = ["ma.md", "nz.md", "mzz.md", "mz.py", "p83-menu-zoom.png"]
+            .into_iter()
+            .map(entry)
+            .collect();
+        let candidates: Vec<usize> = (0..entries.len()).collect();
+        let mut searcher = FuzzySearcher::new();
+        let results = searcher.search("mz", &entries, &candidates, 50);
+        let names: Vec<&str> = results
+            .iter()
+            .map(|&(idx, _)| entries[idx].name.as_str())
+            .collect();
+        assert!(
+            names.contains(&"mz.py"),
+            "contiguous match lost, got {names:?}"
+        );
+        assert!(
+            !names.contains(&"ma.md")
+                && !names.contains(&"nz.md")
+                && !names.contains(&"p83-menu-zoom.png"),
+            "short query widened by the typo tier, got {names:?}"
+        );
     }
 
     #[test]

@@ -609,29 +609,88 @@ pub fn extract_document(path: &Path, max_bytes: u64) -> Option<DocumentExtract> 
     extract_document_checked(path, max_bytes).0
 }
 
+/// Why a document ended up with no text, or with only part of it.
+///
+/// The indexer stores this next to the file, so "this PDF has never had text"
+/// becomes "this PDF was stopped by the time budget" instead of a permanent
+/// pending flag nobody can explain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExtractSkip {
+    /// Over `content_max_file_size_mb`: skipped without reading.
+    TooLarge,
+    /// Password protected; the stored text is a placeholder.
+    Encrypted,
+    /// No text layer (image-only scan) and no OCR engine to read the pixels.
+    Scanned,
+    /// The per-file timeout fired. The work may still be running.
+    Timeout,
+    /// Every extraction slot stayed busy for `SLOT_WAIT_TIMEOUT`.
+    Busy,
+    /// The parser ran and produced nothing (malformed file, unsupported
+    /// construction, panic caught).
+    ParseError,
+}
+
+impl ExtractSkip {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ExtractSkip::TooLarge => "too_large",
+            ExtractSkip::Encrypted => "encrypted",
+            ExtractSkip::Scanned => "scanned",
+            ExtractSkip::Timeout => "timeout",
+            ExtractSkip::Busy => "busy",
+            ExtractSkip::ParseError => "parse_error",
+        }
+    }
+}
+
+/// Extraction result with the reason nothing (or only part) came out.
+pub struct ExtractOutcome {
+    pub document: Option<DocumentExtract>,
+    /// Incomplete work: retry on a later crawl.
+    pub retry: bool,
+    pub skip: Option<ExtractSkip>,
+}
+
+/// Like [`extract_document_checked`], plus the reason the text is missing.
+pub fn extract_document_outcome(path: &Path, max_bytes: u64) -> ExtractOutcome {
+    let retry = std::sync::Arc::new(AtomicBool::new(false));
+    let (document, skip) = extract_document_tracked(path, max_bytes, &retry);
+    ExtractOutcome {
+        document,
+        retry: retry.load(Ordering::SeqCst),
+        skip,
+    }
+}
+
 /// Like [`extract_document`], plus whether the extraction was *incomplete*:
 /// it timed out, found every slot busy, or needed an OCR engine that could not
 /// run. The indexer keeps such files pending and retries them instead of
 /// recording "no text" for good.
 pub fn extract_document_checked(path: &Path, max_bytes: u64) -> (Option<DocumentExtract>, bool) {
-    let retry = std::sync::Arc::new(AtomicBool::new(false));
-    let document = extract_document_tracked(path, max_bytes, &retry);
-    (document, retry.load(Ordering::SeqCst))
+    let outcome = extract_document_outcome(path, max_bytes);
+    (outcome.document, outcome.retry)
 }
 
 fn extract_document_tracked(
     path: &Path,
     max_bytes: u64,
     retry: &std::sync::Arc<AtomicBool>,
-) -> Option<DocumentExtract> {
-    let meta = std::fs::metadata(path).ok()?;
+) -> (Option<DocumentExtract>, Option<ExtractSkip>) {
+    let meta = match std::fs::metadata(path) {
+        Ok(meta) => meta,
+        // A file that vanished or cannot be stat'ed is not a permanent verdict:
+        // leave it without a skip reason so the next crawl re-examines it.
+        Err(_) => return (None, None),
+    };
     let file_size = meta.len();
-    let mtime = meta
-        .modified()
-        .ok()?
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()?
-        .as_secs();
+    let mtime = match meta.modified() {
+        Ok(mtime) => match mtime.duration_since(std::time::UNIX_EPOCH) {
+            Ok(delta) => delta.as_secs(),
+            Err(_) => 0,
+        },
+        Err(_) => 0,
+    };
 
     // Content policy: metadata-only above the configured file-size cap.
     // CSV/TSV/Parquet are sampled from the head, so their cost does not grow
@@ -645,7 +704,13 @@ fn extract_document_tracked(
                 .any(|s| ext.eq_ignore_ascii_case(s))
         });
     if file_size > content_max_file_size_bytes() && !head_sampled {
-        return None;
+        return (None, Some(ExtractSkip::TooLarge));
+    }
+
+    // An empty file has no text and never will: that is a result, not a parse
+    // failure, so it must not be recorded as `parse_error`.
+    if file_size == 0 {
+        return (None, None);
     }
 
     // External extractors are opt-in and keyed by extension/MIME. Resolve
@@ -658,7 +723,7 @@ fn extract_document_tracked(
     // not reused after the setting is turned off. The sniff is only needed on
     // this path; the normal flow below still checks the cache first.
     if external.is_none() && !ocr_enabled() && sniff_format(path) == DocumentFormat::Image {
-        return None;
+        return (None, None);
     }
 
     // Check cache first
@@ -666,7 +731,7 @@ fn extract_document_tracked(
     {
         let mut cache = get_extraction_cache().lock().unwrap();
         if let Some(cached) = cache.get(&cache_key) {
-            return Some(cached);
+            return (Some(cached), None);
         }
     }
 
@@ -703,6 +768,7 @@ fn extract_document_tracked(
                         file_size,
                         worker_external,
                         &worker_retry,
+                        timeout,
                     )
                 }))
                 .unwrap_or_else(|_| {
@@ -717,11 +783,11 @@ fn extract_document_tracked(
             });
 
             match rx.recv_timeout(timeout) {
-                Ok(result) => result,
+                Ok(result) => (result, None),
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                     warn_extraction_timeout(path, timeout);
                     retry.store(true, Ordering::SeqCst);
-                    None
+                    (None, Some(ExtractSkip::Timeout))
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                     retry.store(true, Ordering::SeqCst);
@@ -729,7 +795,7 @@ fn extract_document_tracked(
                         "[Kensaku] Text extraction worker exited without a result; leaving pending: {}",
                         path.display()
                     );
-                    None
+                    (None, Some(ExtractSkip::ParseError))
                 }
             }
         }
@@ -738,11 +804,36 @@ fn extract_document_tracked(
         (Some(_), None) => {
             warn_slot_saturation(path);
             retry.store(true, Ordering::SeqCst);
-            None
+            (None, Some(ExtractSkip::Busy))
         }
         // Pool creation failed (rare); fall back to inline extraction.
-        (None, _) => extract_document_inner(path, capped_bytes, format, file_size, external, retry),
+        (None, _) => (
+            extract_document_inner(
+                path,
+                capped_bytes,
+                format,
+                file_size,
+                external,
+                retry,
+                timeout,
+            ),
+            None,
+        ),
     };
+    let (result, skip) = result;
+    // A document that parsed but says why it has no usable text is reported by
+    // its own flags; a silent `None` is a parser failure.
+    let skip = skip.or_else(|| {
+        result.as_ref().map_or(Some(ExtractSkip::ParseError), |doc| {
+            if doc.is_encrypted {
+                Some(ExtractSkip::Encrypted)
+            } else if doc.is_scanned {
+                Some(ExtractSkip::Scanned)
+            } else {
+                None
+            }
+        })
+    });
 
     // Cache the result. Very large documents are skipped: the cache exists for
     // query-time snippets and repeated small extractions, not to pin megabytes
@@ -756,9 +847,10 @@ fn extract_document_tracked(
     }
 
     crate::util::memory::release_memory();
-    result
+    (result, skip)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn extract_document_inner(
     path: &Path,
     capped_bytes: usize,
@@ -766,6 +858,7 @@ fn extract_document_inner(
     file_size: u64,
     external: Option<ExternalExtractor>,
     retry: &AtomicBool,
+    timeout: Duration,
 ) -> Option<DocumentExtract> {
     // OCR could not run, but an engine *should* be usable (it was a moment
     // ago, or is still loading): retry later. When no engine exists at all
@@ -810,7 +903,22 @@ fn extract_document_inner(
 
     match format {
         DocumentFormat::Pdf => {
-            let res = pdf::extract_pdf(path, capped_bytes)?;
+            // Leave a quarter of the caller's timeout as headroom, so the PDF
+            // reader stops itself and still returns the pages it read. Without
+            // it a large report either truncates the answer or (worse) gets
+            // abandoned by the timeout and comes back pending on every crawl.
+            let budget = timeout.mul_f32(0.75);
+            let res = pdf::extract_pdf_with_budget(path, capped_bytes, budget)?;
+            if res.truncated {
+                crate::crashlog::info(&format!(
+                    "pdf read stopped early: {} of {} pages ({} of {:.1} MiB text) {}",
+                    res.pages_read,
+                    res.page_count,
+                    res.text.len(),
+                    file_size as f64 / 1_048_576.0,
+                    path.display()
+                ));
+            }
             if res.ocr_unavailable {
                 ocr_retry();
             }
@@ -1124,6 +1232,7 @@ mod tests {
             source.len() as u64,
             None,
             &AtomicBool::new(false),
+            std::time::Duration::from_secs(10),
         )
         .unwrap();
         assert!(document.text.contains("HeadLabel"));

@@ -127,6 +127,9 @@ impl MetadataDb {
             "ALTER TABLE nodes ADD COLUMN look INTEGER",
             "ALTER TABLE nodes ADD COLUMN text_sig BLOB",
             "ALTER TABLE nodes ADD COLUMN content_pending INTEGER NOT NULL DEFAULT 0",
+            // Why a file has no text: too_large / encrypted / scanned /
+            // timeout / busy / parse_error. See `extract::ExtractSkip`.
+            "ALTER TABLE nodes ADD COLUMN content_skip TEXT",
             "ALTER TABLE units ADD COLUMN vec BLOB",
         ] {
             if let Err(e) = conn.execute(ddl, []) {
@@ -1425,6 +1428,48 @@ impl MetadataDb {
         )
         .map_err(|e| format!("Failed to mark '{}' pending: {}", path.display(), e))?;
         Ok(())
+    }
+
+    /// Records why a file has no text (or only part of it), so a file that
+    /// will never be retried is not just a silent gap in the index.
+    ///
+    /// The `WHERE` guard keeps the write to the rows that actually change: a
+    /// crawl visits every file, and rewriting 23k identical rows would turn a
+    /// no-op scan into 23k page dirtied for nothing.
+    pub fn set_content_skip(&self, path: &Path, reason: &str) -> Result<(), String> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE nodes SET content_skip = ?2
+             WHERE path = ?1 AND (content_skip IS NULL OR content_skip <> ?2)",
+            params![path.to_string_lossy().to_string(), reason],
+        )
+        .map_err(|e| format!("Failed to record a skip reason for '{}': {}", path.display(), e))?;
+        Ok(())
+    }
+
+    /// Removes the stored reason after a file finally produced text.
+    pub fn clear_content_skip(&self, path: &Path) -> Result<(), String> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE nodes SET content_skip = NULL WHERE path = ?1 AND content_skip IS NOT NULL",
+            params![path.to_string_lossy().to_string()],
+        )
+        .map_err(|e| format!("Failed to clear the skip reason for '{}': {}", path.display(), e))?;
+        Ok(())
+    }
+
+    /// Every file that has no text, with the recorded reason. Used by the
+    /// diagnostics that explain an index gap instead of guessing at it.
+    pub fn content_skips(&self) -> Result<Vec<(String, String)>, String> {
+        let conn = self.conn.lock();
+        let mut stmt = conn
+            .prepare("SELECT path, content_skip FROM nodes WHERE content_skip IS NOT NULL")
+            .map_err(|e| format!("Failed to read skip reasons: {e}"))?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(|e| format!("Failed to read skip reasons: {e}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("Failed to read skip reasons: {e}"))
     }
 
     /// Flags exactly these files for a content re-read and a re-embedding.

@@ -134,6 +134,92 @@ describe("dialog semantics after LC-20", () => {
   });
 });
 
+describe("dialog focus containment after LC-25", () => {
+  /* These cases mount on their own root: they assert what happens *during*
+     unmount (focus restoration), so they must control that moment instead of
+     leaving it to the shared afterEach. */
+  let localHost: HTMLDivElement;
+  let localRoot: Root;
+
+  beforeEach(() => {
+    localHost = document.createElement("div");
+    document.body.appendChild(localHost);
+    localRoot = createRoot(localHost);
+  });
+
+  afterEach(async () => {
+    await act(async () => localRoot.unmount());
+    localHost.remove();
+    document.querySelectorAll("body > button").forEach((node) => node.remove());
+  });
+
+  /** A trigger outside the dialog, so focus restoration has somewhere to go. */
+  function withTrigger(): HTMLButtonElement {
+    const trigger = document.createElement("button");
+    trigger.textContent = "row";
+    document.body.appendChild(trigger);
+    trigger.focus();
+    return trigger;
+  }
+
+  function key(name: string, shiftKey = false) {
+    // `cancelable` matters: preventDefault() on a non-cancelable event leaves
+    // defaultPrevented false, and the assertion would then read as "not trapped"
+    // even though the handler ran.
+    const event = new KeyboardEvent("keydown", { key: name, shiftKey, bubbles: true, cancelable: true });
+    act(() => {
+      document.dispatchEvent(event);
+    });
+    return event;
+  }
+
+  it("moves focus into the preview dialog, traps Tab, and restores it on close", async () => {
+    const trigger = withTrigger();
+    await act(async () => {
+      localRoot.render(<PreviewDialog result={result} onOpen={() => {}} onClose={() => {}} />);
+    });
+    const dialog = localHost.querySelector<HTMLElement>('[role="dialog"]')!;
+
+    expect(dialog.getAttribute("tabindex")).toBe("-1");
+    expect(dialog.getAttribute("aria-describedby")).toBeTruthy();
+    expect(dialog.contains(document.activeElement), "focus starts inside").toBe(true);
+
+    // Tab from the last control wraps to the first instead of escaping.
+    const controls = Array.from(dialog.querySelectorAll<HTMLElement>("button"));
+    controls[controls.length - 1].focus();
+    const tab = key("Tab");
+    expect(tab.defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(controls[0]);
+
+    // Shift+Tab from the first control wraps to the last.
+    controls[0].focus();
+    const back = key("Tab", true);
+    expect(back.defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(controls[controls.length - 1]);
+
+    // Focus moved out (a click on the scrim, a script) is pulled back inside.
+    trigger.focus();
+    act(() => {
+      trigger.dispatchEvent(new FocusEvent("focusin", { bubbles: true }));
+    });
+    expect(dialog.contains(document.activeElement), "focus pulled back inside").toBe(true);
+
+    await act(async () => localRoot.unmount());
+    expect(document.activeElement, "focus restored to the trigger").toBe(trigger);
+  });
+
+  it("restores focus for the details dialog", async () => {
+    const trigger = withTrigger();
+    await act(async () => {
+      localRoot.render(<DetailsDialog result={result} onClose={() => {}} />);
+    });
+    const dialog = localHost.querySelector<HTMLElement>('[role="dialog"]')!;
+    expect(dialog.contains(document.activeElement), "focus starts inside").toBe(true);
+    await act(async () => localRoot.unmount());
+    expect(document.activeElement, "focus restored to the trigger").toBe(trigger);
+  });
+});
+
 describe("settings: Performance & memory card", () => {
   it("renders the thread stepper and the live decode budget, and saves the thread count", async () => {
     await render(<Settings onClose={() => {}} initialSection="general" onConfigSaved={() => {}} />);
