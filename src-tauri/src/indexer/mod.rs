@@ -13,7 +13,8 @@ use crate::config::KensakuConfig;
 use crate::embed::units::chunk_text;
 use crate::embed::{EMBEDDING_DIM, EmbeddingQueue, ModelRegistry, Unit, UnitStore};
 use crate::indexer::content::{
-    ContentIndex, is_indexable_extension, is_indexable_file_name, read_text_content_checked,
+    ContentIndex, ORPHAN_SWEEP_MIN_AGE, is_indexable_extension, is_indexable_file_name,
+    read_text_content_checked,
 };
 use crate::indexer::extract::IndexMode;
 use crate::indexer::metadata::MetadataStore;
@@ -1769,12 +1770,16 @@ impl IndexerManager {
             // Reclaim dead segment files in case a merge finished while a
             // reader still had the old files mapped (Windows refuses the
             // delete until the mapping is dropped). Cheap when nothing is
-            // pending: scans the managed-files list once.
+            // pending: scans the managed-files list once. Then sweep segment
+            // files Tantivy's GC can no longer see (not live, not managed,
+            // older than the grace period).
             if let Some(c_index) = content_index.read().as_ref() {
                 let (deleted, failed) = c_index.garbage_collect();
-                if deleted > 0 || failed > 0 {
+                let (orphans, orphan_failed) =
+                    c_index.sweep_orphan_segments_older_than(ORPHAN_SWEEP_MIN_AGE);
+                if deleted + failed + orphans + orphan_failed > 0 {
                     crate::crashlog::info(&format!(
-                        "scan: index gc — deleted {deleted} dead segment file(s), {failed} still mapped"
+                        "scan: index gc — deleted {deleted} dead segment file(s), {failed} still mapped; swept {orphans} orphan file(s), {orphan_failed} failed"
                     ));
                 }
             }

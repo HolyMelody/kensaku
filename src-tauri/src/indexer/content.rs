@@ -13,6 +13,7 @@ use tantivy::query::{
     AllQuery, BooleanQuery, Occur, Query, QueryParser, RangeQuery, RegexQuery, TermQuery,
 };
 use tantivy::schema::*;
+use tantivy::merge_policy::LogMergePolicy;
 use tantivy::tokenizer::NgramTokenizer;
 use tantivy::{Index, IndexReader, IndexWriter, ReloadPolicy, TantivyDocument, Term, doc};
 
@@ -399,6 +400,25 @@ pub const SCHEMA_MARKER_FILE: &str = "content.schema";
 const WRITER_OPEN_ATTEMPTS: u32 = 20;
 const WRITER_OPEN_BACKOFF: std::time::Duration = std::time::Duration::from_millis(100);
 
+/// Segments below this many documents share the lowest merge level.
+///
+/// Tantivy's `LogMergePolicy` bundles every segment smaller than
+/// `min_layer_size` (default 10 000 docs) into one level. On a personal
+/// corpus — one large segment from the first full crawl, one mid-sized
+/// stratum, and a steady trickle of 1-doc watcher commits — that meant the
+/// mid-sized segment (3 700 docs, ~520 MB on disk) was merged again with the
+/// new 1-doc segments every 7 commits: a fresh ~520 MB copy every couple of
+/// minutes, each time leaving the previous copy behind on Windows while a
+/// reader still had it mapped (observed 2.5 GB -> 4.6 GB in 15 minutes).
+/// Lowering the floor lets tiny segments merge among themselves first; a
+/// larger segment is only rewritten once enough similarly sized peers exist.
+const CONTENT_MERGE_MIN_LAYER_SIZE: u32 = 1_000;
+
+/// Minimum age of a file before the in-session orphan sweep may delete it.
+/// A merge registers its output files before writing them, so they are never
+/// orphans; the grace period only protects against the unexpected.
+pub const ORPHAN_SWEEP_MIN_AGE: std::time::Duration = std::time::Duration::from_secs(300);
+
 /// Opens the single Tantivy writer for `index`, waiting out a transient
 /// `LockBusy`. Any other failure (permissions, corruption, a lock we cannot
 /// see) is reported immediately instead of being retried.
@@ -410,7 +430,12 @@ fn open_content_writer(index: &Index) -> Result<IndexWriter, String> {
     let mut attempt = 1;
     loop {
         match index.writer_with_num_threads(1, 16_000_000) {
-            Ok(writer) => return Ok(writer),
+            Ok(writer) => {
+                let mut policy = LogMergePolicy::default();
+                policy.set_min_layer_size(CONTENT_MERGE_MIN_LAYER_SIZE);
+                writer.set_merge_policy(Box::new(policy));
+                return Ok(writer);
+            }
             Err(tantivy::TantivyError::LockFailure(
                 tantivy::directory::error::LockError::LockBusy,
                 _,
@@ -708,10 +733,23 @@ impl ContentIndex {
     /// fresh reader has not mapped any dead segment. Returns
     /// `(deleted, failed)` file counts.
     pub fn sweep_orphan_segments(&self) -> (usize, usize) {
+        self.sweep_orphan_segments_older_than(std::time::Duration::ZERO)
+    }
+
+    /// Like [`Self::sweep_orphan_segments`], but only touches orphan files at
+    /// least `min_age` old, and never a file Tantivy itself registered (those
+    /// belong to Tantivy's GC: an in-flight merge registers its output before
+    /// writing it). Safe to call from a live crawl; the crawl end uses
+    /// [`ORPHAN_SWEEP_MIN_AGE`]. Returns `(deleted, failed)` file counts.
+    pub fn sweep_orphan_segments_older_than(
+        &self,
+        min_age: std::time::Duration,
+    ) -> (usize, usize) {
         let Ok(live) = self.index.searchable_segment_ids() else {
             return (0, 0);
         };
         let live: HashSet<String> = live.iter().map(|id| id.uuid_string()).collect();
+        let managed = self.index.directory().list_managed_files();
         let Ok(entries) = fs::read_dir(&self.index_dir) else {
             return (0, 0);
         };
@@ -729,8 +767,19 @@ impl ContentIndex {
             if stem.len() != 32 || !stem.bytes().all(|b| b.is_ascii_hexdigit()) {
                 continue;
             }
-            if live.contains(stem) {
+            if live.contains(stem) || managed.contains(Path::new(name)) {
                 continue;
+            }
+            if !min_age.is_zero() {
+                let old_enough = entry
+                    .metadata()
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|mtime| mtime.elapsed().ok())
+                    .is_some_and(|age| age >= min_age);
+                if !old_enough {
+                    continue;
+                }
             }
             match fs::remove_file(entry.path()) {
                 Ok(()) => deleted += 1,
@@ -868,9 +917,30 @@ impl ContentIndex {
     }
 
     pub fn commit(&self) -> Result<(), String> {
-        let mut writer = self.writer()?.write();
-        writer.commit().map_err(|e| e.to_string())?;
+        {
+            let mut writer = self.writer()?.write();
+            writer.commit().map_err(|e| e.to_string())?;
+            // Ask Tantivy to reclaim segment files that a merge (this commit
+            // or an earlier one) made obsolete, without waiting: the GC task
+            // is queued behind the commit on the segment updater thread, and
+            // waiting here would block the caller behind any merge the commit
+            // just scheduled. Before this, a watcher-driven commit storm
+            // only got collected at the next crawl end or process start.
+            let _ = writer.garbage_collect_files();
+        }
         self.reader.reload().map_err(|e| e.to_string())?;
+        // Self-heal: segment files that nothing references any more (not a
+        // live segment, not registered in `.managed.json`) and that are past
+        // the grace period are removed here as well as at crawl end, so a
+        // long-running session that only sees watcher commits does not
+        // accumulate them. Cheap: one directory listing plus a metadata call
+        // per segment file.
+        let (swept, failed) = self.sweep_orphan_segments_older_than(ORPHAN_SWEEP_MIN_AGE);
+        if swept + failed > 0 {
+            crate::crashlog::info(&format!(
+                "index gc at commit: swept {swept} orphan segment file(s), {failed} failed"
+            ));
+        }
         Ok(())
     }
 
@@ -2980,6 +3050,71 @@ mod tests {
                 "live segment file must survive the sweep"
             );
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn orphan_sweep_with_grace_keeps_young_files_and_managed_segments() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "kensaku-content-test-orphan-grace-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let index = ContentIndex::new(&dir).expect("create content index");
+        index
+            .add_or_update(
+                Path::new("/tmp/kensaku/grace/a.txt"),
+                "a.txt",
+                "alpha beta gamma",
+                0,
+                0,
+                Some("txt"),
+            )
+            .unwrap();
+        index.commit().unwrap();
+
+        // A fresh orphan must wait out the grace period so an in-session sweep
+        // cannot race a merge that is still writing its output.
+        let young = dir.join("11111111111111111111111111111111.store");
+        fs::write(&young, b"young orphan").unwrap();
+        let (deleted, _failed) = index.sweep_orphan_segments_older_than(ORPHAN_SWEEP_MIN_AGE);
+        assert_eq!(deleted, 0, "a freshly written orphan must survive the grace period");
+        assert!(young.exists());
+
+        let file = fs::OpenOptions::new().write(true).open(&young).unwrap();
+        file.set_modified(
+            SystemTime::now() - ORPHAN_SWEEP_MIN_AGE - std::time::Duration::from_secs(60),
+        )
+        .unwrap();
+        drop(file);
+        let (deleted, _failed) = index.sweep_orphan_segments_older_than(ORPHAN_SWEEP_MIN_AGE);
+        assert_eq!(deleted, 1, "an orphan past the grace period must be swept");
+        assert!(!young.exists());
+
+        // A segment file the writer registered (`.managed.json`) but that is
+        // not in meta.json yet — this is what an in-flight merge's output
+        // looks like from the outside — must be left to Tantivy's own GC.
+        use tantivy::Directory as _;
+        let managed_id = "22222222222222222222222222222222";
+        let managed_file = dir.join(format!("{managed_id}.store"));
+        index
+            .index
+            .directory()
+            .atomic_write(
+                &std::path::PathBuf::from(format!("{managed_id}.store")),
+                b"registered but not in meta.json",
+            )
+            .unwrap();
+        assert!(managed_file.exists());
+        let (deleted, _failed) = index.sweep_orphan_segments();
+        assert_eq!(deleted, 0, "a registered segment file is not an orphan");
+        assert!(managed_file.exists(), "managed segment file was swept");
+        index.commit().unwrap();
+        drop(index);
         let _ = fs::remove_dir_all(&dir);
     }
 }
