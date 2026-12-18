@@ -288,9 +288,17 @@
 - **验证**（user-data，`kensaku-cli.exe` 10:34:50 / `6198B47A…58A0`，limit 100）：`total 473 → 226`；top20 全为 FileName 命中（名著.md 0.988、民主.md #2 0.972、民族.md、美洲.md、明治维新.md、毛泽东思想万岁.pdf…）；无关 PDF 首个 #38（601658_2021.pdf 0.612）；GUI 复测 `gui-test\shot-lc24-gui-mz.png`。对照表与命令见 `kensaku-notes\TRACE-empty-search.md` §13。
 - **回滚**：同 LC-24 提交（`git revert`）。
 
+## LC-24-C 索引常驻增长续修：合并策略分层 + 每次 commit 后 GC + 限龄孤儿清扫（提交 `576768d`）
+
+- **改动文件**：`src-tauri/src/indexer/content.rs`（`open_content_writer` 调 `LogMergePolicy::set_min_layer_size(1_000)`，常量 `CONTENT_MERGE_MIN_LAYER_SIZE`；`commit()` 在 `writer.commit()` 后排队一次 `garbage_collect_files()`，并在 `reader.reload()` 后调 `sweep_orphan_segments_older_than(ORPHAN_SWEEP_MIN_AGE)`；`ORPHAN_SWEEP_MIN_AGE = 300 s`；`sweep_orphan_segments()` 改为零龄版本，新增 `sweep_orphan_segments_older_than()`：跳过活段、跳过 `.managed.json` 里注册过的文件、按 mtime 过龄才删；新单测 `orphan_sweep_with_grace_keeps_young_files_and_managed_segments`）、`src-tauri/src/indexer/mod.rs`（crawl 结束：`garbage_collect()` + `sweep_orphan_segments_older_than(ORPHAN_SWEEP_MIN_AGE)`，日志 `scan: index gc — deleted … still mapped; swept … orphan file(s), … failed`）。
+- **Why（10:30–10:47 实测）**：10:28 首次 GC 后索引 2.47 GB，但 GUI 常驻 15 分钟又涨到 4.62 GB（10:45:31，109 文件）。两条叠加：① tantivy 默认 `LogMergePolicy` 的 `min_layer_size=10 000` 把「小于 1 万 doc」全部并进同一层：16 939-doc 大段之下，3 700-doc 的中段（~520 MB）和陈旧的 1-doc watcher 提交同层，**每 7 次 1-doc 提交就把 3 700-doc 段整段重写一次**（10:25 / 10:32 / 10:35 / 10:38 / 10:40 / 10:45 各出现一个 ~518 MB 新段）；② 旧副本的删除只在下次 commit 的 GC 或进程启动/ crawl 结束才做，常驻期间只增不减（`index-lc24b-at-stop.txt`：289dd308 + c656f5cc 活段 2.53 GB，4 个 518 MB 段 + 1 个 189 MB 半段为死段 2.26 GB）。
+- **关键点**：`fs::remove_file` 在本机 Rust 1.100.1 上对**仍被 mmap 的文件**返回 `Ok` 且名字立即消失（探针 `kensaku-notes\probe\mmap_probe.rs` / `gc_probe.rs`），所以删不掉不是 mmap 造成的，而是 GC 调用时机的缺口；孤儿清扫必须跳过 `managed`（合并中的输出先注册再写盘），并设 300 s 龄限防误删；`atomic_write` 可注册「已注册但未进 meta」的段文件（单测用）。
+- **验证**：`logs2\full-test-default.log` 634 passed / 0 failed / 14 ignored（新增 1 条）；`content-orphan-tests.log` 2 passed。user-data 重启（10:55:15，`kensaku.exe` 10:53:21 / `F500BA54…1B74`）：`index gc at open: … orphan segments deleted 13, failed 0`，4.678 GB → 2.469 GB；之后 5 分钟每 30 s 采样（`logs2\lc24d-growth.txt`）：恒 2.47 GB，orphanIds=0，live 段 289dd308(1937 MB)+c656f5cc(591 MB)+4 个 ≤1 MB 小段，小段随提交分分合合、总大小不变；`state --json`（`logs2\state-lc24d-after.json`）：`files=23391`、`content_docs=20647`、`index_bytes=2,664,280,052`、`index_bytes_per_file=113,901`、`health="ok"`；`search mz`（`logs2\search-mz-after-d.json`）：`total=226`，top20 全 FileName、民主.md #2（0.971）。
+- **回滚**：`git revert 576768d`。
+
 ### 重放顺序（补充）
 
-`… → 92b5618 → (LC-21 台账) → ac7fa49 (LC-22) → <LC-23/24 代码提交> → <LC-23/24 台账提交>`
+`… → 92b5618 → (LC-21 台账) → ac7fa49 (LC-22) → 88f5a66 (LC-23/LC-24-A/LC-24-B 代码) → eeab61f (LC-23/24 台账) → 576768d (LC-24-C 代码) → <LC-24-C 台账>`
 
 ### 重放顺序（rebase / cherry-pick 链）
 
