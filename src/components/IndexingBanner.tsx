@@ -25,11 +25,16 @@ function describe(
 
   switch (phase) {
     case "walking": {
+      // While the walk is running the total is not known yet; the backend
+      // still reports how many entries have been found so far in
+      // `files_indexed`, so the banner can show movement instead of a bare
+      // "looking for changes".
       const total = status.total_files ?? 0;
+      const found = total || status.files_indexed || 0;
       return {
         label: t("indexingBanner.walking"),
-        detail: total
-          ? t("indexingBanner.foundFiles", { count: formatComma(total) })
+        detail: found
+          ? t("indexingBanner.foundFiles", { count: formatComma(found) })
           : t("indexingBanner.checking"),
       };
     }

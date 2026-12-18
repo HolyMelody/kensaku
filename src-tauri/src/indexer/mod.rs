@@ -17,7 +17,7 @@ use crate::indexer::content::{
 };
 use crate::indexer::extract::IndexMode;
 use crate::indexer::metadata::MetadataStore;
-use crate::indexer::walker::{FileEntry, is_cloud_placeholder_path, walk_directories_until};
+use crate::indexer::walker::{FileEntry, is_cloud_placeholder_path, walk_directories_with_progress};
 use crate::indexer::watcher::{WatcherHandle, start_file_watcher};
 use crate::search::{SearchDispatcher, SearchResponse, SortOrder};
 use parking_lot::{Mutex, RwLock};
@@ -850,6 +850,7 @@ impl IndexerManager {
             // Balanced/eco keep the crawl thread in the OS idle class; full
             // leaves it at normal priority. Failures are advisory.
             crate::util::priority::apply(crawl_mode);
+            let crawl_started = Instant::now();
 
             crawl_start_unix_ms.store(now_unix_ms(), Ordering::Relaxed);
             watcher_ok.store(false, Ordering::Relaxed);
@@ -902,14 +903,44 @@ impl IndexerManager {
             }
 
             // Phase 1: Collect all entries (jwalk is already parallel internally).
-            let all_entries = walk_directories_until(
+            //
+            // A walk over a large tree can take a while, and until it returns
+            // every per-file counter is zero. The progress callback keeps the
+            // scan banner and `kensaku.log` showing how many entries have been
+            // found so far and where the walk currently is.
+            let walk_started = Instant::now();
+            let walk_status = Arc::clone(&status);
+            let walk_app = Arc::clone(&app_handle);
+            let walk_quiet = quiet;
+            let all_entries = walk_directories_with_progress(
                 &watched_dirs,
                 &excluded_dirs,
                 include_ignored,
                 skip_hidden,
                 &cancel_requested,
+                |found, last| {
+                    crate::crashlog::info(&format!(
+                        "scan: walk {found} entries in {:.1}s; at {}",
+                        walk_started.elapsed().as_secs_f32(),
+                        last.display()
+                    ));
+                    if walk_quiet {
+                        return;
+                    }
+                    let mut st = walk_status.write();
+                    st.files_indexed = found;
+                    st.phase = "walking".to_string();
+                    st.current_status = format!("Scanning files… {found} entries found");
+                    Self::emit_status(&walk_app, &st);
+                },
             );
             let total_entries = all_entries.len();
+            crate::crashlog::info(&format!(
+                "scan: walk finished with {} entries in {:.1}s (roots: {:?})",
+                total_entries,
+                walk_started.elapsed().as_secs_f32(),
+                watched_dirs
+            ));
             if !quiet {
                 let mut st = status.write();
                 st.total_files = total_entries;
@@ -921,6 +952,7 @@ impl IndexerManager {
             // Phase 2a: Filter excluded extensions, check incremental, add metadata.
             // Collect indexable files for parallel content extraction.
             let mut to_extract: Vec<ExtractJob> = Vec::new();
+            let metadata_pass_started = Instant::now();
 
             for entry in all_entries {
                 if cancel_requested.load(Ordering::Relaxed) {
@@ -1030,6 +1062,16 @@ impl IndexerManager {
                 }
             }
 
+            crate::crashlog::info(&format!(
+                "scan: metadata pass over {} entries in {:.1}s ({} new, {} restamped, {} pending, {} queued for extraction)",
+                total_entries,
+                metadata_pass_started.elapsed().as_secs_f32(),
+                new_files,
+                restamped_files,
+                pending_files,
+                to_extract.len()
+            ));
+
             // Index text and small files first. Images (OCR) are the slow tail,
             // so this makes the lexical index useful earlier in the crawl while
             // the same total amount of work is done. Within each class, newest
@@ -1072,6 +1114,13 @@ impl IndexerManager {
                     format!("Extracting text from {} potential files...", extract_total);
                 Self::emit_status(&app_handle, &st);
             }
+
+            let extract_started = Instant::now();
+            crate::crashlog::info(&format!(
+                "scan: extraction start — {} file(s) queued, {} worker(s)",
+                extract_total,
+                crate::indexer::extract::extraction_concurrency()
+            ));
 
             let semantic_enabled = config_arc.read().semantic_enabled;
             let model = semantic_enabled.then(|| ModelRegistry::global().clone());
@@ -1397,6 +1446,13 @@ impl IndexerManager {
                 }
             });
 
+            crate::crashlog::info(&format!(
+                "scan: extraction finished {} file(s) in {:.1}s ({} with text)",
+                extract_total,
+                extract_started.elapsed().as_secs_f32(),
+                content_count
+            ));
+
             // Replacements are now in the unit store and the open transaction.
             // Delete only the old row ids for files whose extraction completed,
             // so a paused or cancelled crawl never drops semantic search.
@@ -1703,6 +1759,25 @@ impl IndexerManager {
                 files_count,
                 content_count
             );
+            crate::crashlog::info(&format!(
+                "scan: crawl finished — {} files ({} with full text) in {:.1}s total",
+                files_count,
+                content_count,
+                crawl_started.elapsed().as_secs_f32()
+            ));
+
+            // Reclaim dead segment files in case a merge finished while a
+            // reader still had the old files mapped (Windows refuses the
+            // delete until the mapping is dropped). Cheap when nothing is
+            // pending: scans the managed-files list once.
+            if let Some(c_index) = content_index.read().as_ref() {
+                let (deleted, failed) = c_index.garbage_collect();
+                if deleted > 0 || failed > 0 {
+                    crate::crashlog::info(&format!(
+                        "scan: index gc — deleted {deleted} dead segment file(s), {failed} still mapped"
+                    ));
+                }
+            }
 
             // Start file watcher for live changes, replacing any previous one.
             let handle = start_file_watcher(
@@ -2125,11 +2200,18 @@ impl IndexerManager {
             .db()
             .map(|db| db.bloat_free_bytes())
             .unwrap_or(0);
+        let deleted_docs = self
+            .content_index
+            .read()
+            .as_ref()
+            .map(|index| index.deleted_docs())
+            .unwrap_or(0);
         let health = crate::maintenance::assess_index_health(
             tantivy_bytes,
             metadata_bytes,
             metadata_free_bytes,
             files,
+            deleted_docs,
         );
 
         Ok(serde_json::json!({

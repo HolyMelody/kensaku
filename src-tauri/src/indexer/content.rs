@@ -309,6 +309,8 @@ pub struct ContentIndex {
     pub rebuilt: bool,
     /// Reason recorded when an index was rebuilt during migration.
     pub rebuild_reason: Option<String>,
+    /// Directory this index lives in; the orphan-segment sweep needs it.
+    index_dir: PathBuf,
     snippet_cache: Mutex<SnippetCache>,
 }
 
@@ -530,7 +532,7 @@ impl ContentIndex {
             .try_into()
             .map_err(|e| e.to_string())?;
 
-        Ok(Self {
+        let content_index = Self {
             index,
             reader,
             writer: Some(Arc::new(RwLock::new(writer))),
@@ -544,8 +546,21 @@ impl ContentIndex {
             size_field: Some(size_field),
             rebuilt,
             rebuild_reason,
+            index_dir: index_dir.to_path_buf(),
             snippet_cache: Mutex::new(SnippetCache::new(32)),
-        })
+        };
+        // Reclaim dead segment files before anything starts reading: a
+        // previous process may have ended before Tantivy's own GC could
+        // delete files that were still mapped on Windows, and a half-failed
+        // rebuild can leave segment files Tantivy's GC cannot even see.
+        let (gc_deleted, gc_failed) = content_index.garbage_collect();
+        let (orphan_deleted, orphan_failed) = content_index.sweep_orphan_segments();
+        if gc_deleted + gc_failed + orphan_deleted + orphan_failed > 0 {
+            crate::crashlog::info(&format!(
+                "index gc at open: managed deleted {gc_deleted}, failed {gc_failed}; orphan segments deleted {orphan_deleted}, failed {orphan_failed}"
+            ));
+        }
+        Ok(content_index)
     }
 
     /// Opens an existing index for searching only.
@@ -606,6 +621,7 @@ impl ContentIndex {
             size_field,
             rebuilt: false,
             rebuild_reason: None,
+            index_dir: index_dir.to_path_buf(),
             snippet_cache: Mutex::new(SnippetCache::new(32)),
         })
     }
@@ -642,6 +658,86 @@ impl ContentIndex {
     /// yet-merged documents, which is what Tantivy reports).
     pub fn num_docs(&self) -> u64 {
         self.reader.searcher().num_docs()
+    }
+
+    /// Documents that still occupy segment files but are no longer visible:
+    /// superseded copies left behind by updates and removals. Zero means a
+    /// rebuild would not reclaim anything.
+    pub fn deleted_docs(&self) -> u64 {
+        self.reader
+            .searcher()
+            .segment_readers()
+            .iter()
+            .map(|segment| u64::from(segment.num_deleted_docs()))
+            .sum()
+    }
+
+    /// Deletes segment files that no live segment references any more.
+    ///
+    /// Tantivy runs its own garbage collection after commits and merges, but
+    /// on Windows a merged-away segment that is still memory-mapped by an open
+    /// reader fails to delete (`fs::remove_file` → "being used by another
+    /// process"). Tantivy retries on the next commit; a crawl that ended
+    /// without another commit leaves those files on disk for good. On
+    /// user-data that was 9.6 GB of dead segments next to 2.5 GB of live ones.
+    /// Calling this at open and after a crawl lets the files go as soon as
+    /// the readers have released them. Returns `(deleted, failed)` file counts.
+    pub fn garbage_collect(&self) -> (usize, usize) {
+        let Ok(writer) = self.writer() else {
+            return (0, 0);
+        };
+        let writer = writer.write();
+        match writer.garbage_collect_files().wait() {
+            Ok(result) => (result.deleted_files.len(), result.failed_to_delete_files.len()),
+            Err(_) => (0, 0),
+        }
+    }
+
+    /// Deletes segment files that Tantivy itself can no longer discover.
+    ///
+    /// Tantivy's garbage collection only walks the files listed in
+    /// `.managed.json`. A rebuild that fails half way on Windows leaves the
+    /// recently unmapped segment files in place (`remove_dir_all` gets as far
+    /// as `meta.json` / `.managed.json`, then trips over a mapped file), and
+    /// the next `Index::create_in_dir` starts a fresh `.managed.json` that
+    /// never mentions them. Those files are invisible to Tantivy for good: on
+    /// user-data that was 10.7 GB of dead segments (a 02:06–02:35 rebuild
+    /// loop plus a few later merges) next to 2.5 GB of live ones.
+    ///
+    /// Only safe right after construction: no merge is in flight and the
+    /// fresh reader has not mapped any dead segment. Returns
+    /// `(deleted, failed)` file counts.
+    pub fn sweep_orphan_segments(&self) -> (usize, usize) {
+        let Ok(live) = self.index.searchable_segment_ids() else {
+            return (0, 0);
+        };
+        let live: HashSet<String> = live.iter().map(|id| id.uuid_string()).collect();
+        let Ok(entries) = fs::read_dir(&self.index_dir) else {
+            return (0, 0);
+        };
+        let (mut deleted, mut failed) = (0usize, 0usize);
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            // Segment files are `<32 hex>.<ext>`; everything else (meta.json,
+            // .managed.json, locks, the schema marker) is left alone.
+            let Some((stem, _ext)) = name.split_once('.') else {
+                continue;
+            };
+            if stem.len() != 32 || !stem.bytes().all(|b| b.is_ascii_hexdigit()) {
+                continue;
+            }
+            if live.contains(stem) {
+                continue;
+            }
+            match fs::remove_file(entry.path()) {
+                Ok(()) => deleted += 1,
+                Err(_) => failed += 1,
+            }
+        }
+        (deleted, failed)
     }
 
     pub fn add_or_update(
@@ -2834,5 +2930,56 @@ mod tests {
         assert_eq!(matched, "needle");
 
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn orphan_segment_files_are_swept_at_open() {
+        // A half-failed rebuild (or a merge whose delete failed on Windows)
+        // leaves `<32 hex>.<ext>` segment files that neither meta.json nor
+        // `.managed.json` knows about. The next open must reclaim them while
+        // keeping live segments and non-segment files.
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "kensaku-content-test-orphan-sweep-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        {
+            let first = ContentIndex::new(&dir).expect("create content index");
+            first
+                .add_or_update(
+                    Path::new("/tmp/kensaku/orphan/a.txt"),
+                    "a.txt",
+                    "alpha beta gamma",
+                    0,
+                    0,
+                    Some("txt"),
+                )
+                .unwrap();
+            first.commit().unwrap();
+        }
+
+        let orphan = dir.join("deadbeefdeadbeefdeadbeefdeadbeef.store");
+        fs::write(&orphan, b"stale segment bytes").unwrap();
+        let marker = dir.join("notes.txt");
+        fs::write(&marker, b"not a segment file").unwrap();
+
+        let reopened = ContentIndex::new(&dir).expect("reopen content index");
+        assert!(!orphan.exists(), "orphan segment file must be removed at open");
+        assert!(marker.exists(), "non-segment files must be left alone");
+        assert!(
+            reopened.index.searchable_segment_ids().unwrap().len() >= 1,
+            "live segments must survive the sweep"
+        );
+        for id in reopened.index.searchable_segment_ids().unwrap() {
+            assert!(
+                dir.join(format!("{}.store", id.uuid_string())).exists(),
+                "live segment file must survive the sweep"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }

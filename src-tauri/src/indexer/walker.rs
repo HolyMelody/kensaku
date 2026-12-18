@@ -4,7 +4,6 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::SystemTime;
 
 #[derive(Debug, Clone)]
 pub struct FileEntry {
@@ -74,6 +73,121 @@ pub fn file_identity(meta: &std::fs::Metadata) -> (u64, u64) {
     }
 }
 
+/// What the walk needs to know about one path, read without opening the file.
+///
+/// `std::fs::metadata` on Windows opens a handle (`CreateFileW`) just to read
+/// size, mtime and attributes. On an idle machine that costs about 0.2 ms, but
+/// an on-access filter (Windows Defender real-time scanning, backup / sync
+/// agents) can push each open to 15-20 ms. The walker needs one stat per
+/// entry, so on a 30 000-entry library that is the difference between under a
+/// minute and more than half an hour — and the slow version looks exactly like
+/// a hang ("walking", 0 files). `GetFileAttributesExW` returns the same facts
+/// from the directory entry without opening anything (measured 0.01 ms/file on
+/// the same machine while `CreateFileW` took 17 ms/file).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PathFacts {
+    pub size: u64,
+    /// Seconds since the Unix epoch; `0` when unknown.
+    pub modified: u64,
+    /// Windows file attributes; `0` elsewhere.
+    pub attributes: u32,
+    pub is_dir: bool,
+    /// Filesystem device id, Unix only (`0` elsewhere).
+    pub dev: u64,
+    /// Filesystem inode number, Unix only (`0` elsewhere).
+    pub ino: u64,
+}
+
+#[cfg(windows)]
+const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
+#[cfg(windows)]
+const FILE_ATTRIBUTE_OFFLINE: u32 = 0x0000_1000;
+#[cfg(windows)]
+const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;
+#[cfg(windows)]
+const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+
+/// Reads size / mtime / attributes without opening the path.
+#[cfg(windows)]
+pub fn path_facts(path: &std::path::Path) -> Option<PathFacts> {
+    use std::os::windows::ffi::OsStrExt;
+
+    #[repr(C)]
+    struct Win32FileAttributeData {
+        file_attributes: u32,
+        creation_time: [u32; 2],
+        last_access_time: [u32; 2],
+        last_write_time: [u32; 2],
+        file_size_high: u32,
+        file_size_low: u32,
+    }
+
+    // Declared locally, like `util::priority`: no extra `windows` crate feature
+    // or dependency is needed for one call.
+    unsafe extern "system" {
+        fn GetFileAttributesExW(
+            name: *const u16,
+            info_level: i32,
+            info: *mut Win32FileAttributeData,
+        ) -> i32;
+    }
+
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut data = std::mem::MaybeUninit::<Win32FileAttributeData>::zeroed();
+    // 0 = GetFileExInfoStandard.
+    let ok = unsafe { GetFileAttributesExW(wide.as_ptr(), 0, data.as_mut_ptr()) };
+    if ok == 0 {
+        return None;
+    }
+    let data = unsafe { data.assume_init() };
+    let write_ticks = u64::from(data.last_write_time[1]) << 32 | u64::from(data.last_write_time[0]);
+    // FILETIME: 100 ns ticks since 1601-01-01; Unix epoch is 11644473600 s later.
+    const EPOCH_DIFFERENCE_SECS: u64 = 11_644_473_600;
+    let modified = write_ticks
+        .checked_div(10_000_000)
+        .map(|secs| secs.saturating_sub(EPOCH_DIFFERENCE_SECS))
+        .unwrap_or(0);
+    let size = u64::from(data.file_size_high) << 32 | u64::from(data.file_size_low);
+    Some(PathFacts {
+        size,
+        modified,
+        attributes: data.file_attributes,
+        is_dir: data.file_attributes & FILE_ATTRIBUTE_DIRECTORY != 0,
+        dev: 0,
+        ino: 0,
+    })
+}
+
+/// Reads the same facts through `lstat`, which never opens the file on Unix.
+#[cfg(not(windows))]
+pub fn path_facts(path: &std::path::Path) -> Option<PathFacts> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    #[cfg(unix)]
+    let (dev, ino) = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), meta.ino())
+    };
+    #[cfg(not(unix))]
+    let (dev, ino) = (0, 0);
+    Some(PathFacts {
+        size: meta.len(),
+        modified: meta
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::SystemTime::UNIX_EPOCH).ok())
+            .map(|duration| duration.as_secs())
+            .unwrap_or(0),
+        attributes: 0,
+        is_dir: meta.is_dir(),
+        dev,
+        ino,
+    })
+}
+
 /// True when the file is a cloud-backed placeholder that would be hydrated
 /// (downloaded) if its contents were read.
 ///
@@ -88,12 +202,7 @@ pub fn file_identity(meta: &std::fs::Metadata) -> (u64, u64) {
 pub fn is_cloud_placeholder(meta: &std::fs::Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
 
-    // https://learn.microsoft.com/windows/win32/fileio/file-attribute-constants
-    const FILE_ATTRIBUTE_OFFLINE: u32 = 0x0000_1000;
-    const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
-
-    let attributes = meta.file_attributes();
-    attributes & (FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS) != 0
+    attributes_are_cloud_placeholder(meta.file_attributes())
 }
 
 #[cfg(target_os = "macos")]
@@ -110,10 +219,20 @@ pub fn is_cloud_placeholder(_meta: &std::fs::Metadata) -> bool {
     false
 }
 
+#[cfg(windows)]
+fn attributes_are_cloud_placeholder(attributes: u32) -> bool {
+    // https://learn.microsoft.com/windows/win32/fileio/file-attribute-constants
+    attributes & (FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS) != 0
+}
+
 /// Convenience wrapper for callers that only have a path. A `stat`, which
 /// never downloads anything; on Linux it does not touch the filesystem.
 pub fn is_cloud_placeholder_path(path: &std::path::Path) -> bool {
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        path_facts(path).is_some_and(|facts| attributes_are_cloud_placeholder(facts.attributes))
+    }
+    #[cfg(target_os = "macos")]
     {
         std::fs::metadata(path)
             .map(|meta| is_cloud_placeholder(&meta))
@@ -296,6 +415,27 @@ pub fn is_unpopulated_cloud_dir(_meta: &std::fs::Metadata) -> bool {
     false
 }
 
+/// Path-based [`is_unpopulated_cloud_dir`] that never opens the directory
+/// (Windows: `GetFileAttributesExW`; macOS: `stat`).
+#[cfg(windows)]
+fn is_unpopulated_cloud_dir_path(path: &std::path::Path) -> bool {
+    path_facts(path).is_some_and(|facts| {
+        facts.is_dir
+            && facts.attributes
+                & (FILE_ATTRIBUTE_OFFLINE
+                    | FILE_ATTRIBUTE_RECALL_ON_OPEN
+                    | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS)
+                != 0
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn is_unpopulated_cloud_dir_path(path: &std::path::Path) -> bool {
+    std::fs::metadata(path)
+        .map(|meta| is_unpopulated_cloud_dir(&meta))
+        .unwrap_or(false)
+}
+
 /// True when `path` lives at or below any of `prune_roots`.
 pub fn starts_with_any(path: &std::path::Path, prune_roots: &[PathBuf]) -> bool {
     prune_roots.iter().any(|root| path.starts_with(root))
@@ -372,6 +512,26 @@ pub fn walk_directories_until(
     skip_hidden: bool,
     cancel: &AtomicBool,
 ) -> Vec<FileEntry> {
+    walk_directories_with_progress(dirs, excluded_dirs, include_ignored, skip_hidden, cancel, |_, _| {})
+}
+
+/// How many collected entries sit between two progress callbacks.
+pub const WALK_PROGRESS_EVERY: usize = 500;
+
+/// [`walk_directories_until`] with a progress callback.
+///
+/// `on_progress(collected, last_path)` fires roughly every
+/// [`WALK_PROGRESS_EVERY`] entries that survive the exclusion rules, so a crawl
+/// over a large tree can show that it is moving (and where it is) instead of
+/// reporting zero until the whole walk returns.
+pub fn walk_directories_with_progress<F: FnMut(usize, &std::path::Path)>(
+    dirs: &[PathBuf],
+    excluded_dirs: &[String],
+    include_ignored: bool,
+    skip_hidden: bool,
+    cancel: &AtomicBool,
+    mut on_progress: F,
+) -> Vec<FileEntry> {
     let mut result = Vec::new();
     let mut ignore_dirs: Vec<PathBuf> = Vec::new();
     let excluded_set: HashSet<String> = excluded_dirs.iter().map(|s| s.to_lowercase()).collect();
@@ -413,12 +573,13 @@ pub fn walk_directories_until(
                     // their contents: that is a network fetch (and, for a
                     // phone over Phone Link, an "offline" popup). Detection
                     // is Windows/macOS-only, so other platforms skip the
-                    // extra per-directory stat entirely.
+                    // extra per-directory check entirely. Uses attribute
+                    // facts only — `std::fs::metadata` would open every
+                    // directory.
                     #[cfg(any(windows, target_os = "macos"))]
                     for entry in children.iter_mut().flatten() {
                         if entry.file_type.is_dir()
-                            && let Ok(meta) = std::fs::metadata(entry.path())
-                            && is_unpopulated_cloud_dir(&meta)
+                            && is_unpopulated_cloud_dir_path(&entry.path())
                         {
                             entry.read_children = None;
                         }
@@ -445,19 +606,11 @@ pub fn walk_directories_until(
                 intern_extension(path.extension().and_then(|ext| ext.to_str()))
             };
 
-            let (size, modified, dev, ino) = match entry.metadata() {
-                Ok(meta) => {
-                    let sz = meta.len();
-                    let mod_time = meta
-                        .modified()
-                        .ok()
-                        .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
-                        .map(|d| d.as_secs())
-                        .unwrap_or(0);
-                    let (dev, ino) = file_identity(&meta);
-                    (sz, mod_time, dev, ino)
-                }
-                Err(_) => (0, 0, 0, 0),
+            // Attribute facts, not `entry.metadata()`: the latter opens one
+            // handle per entry on Windows (see `path_facts`).
+            let (size, modified, dev, ino) = match path_facts(&path) {
+                Some(facts) => (facts.size, facts.modified, facts.dev, facts.ino),
+                None => (0, 0, 0, 0),
             };
 
             let char_bloom = compute_char_mask(&name);
@@ -480,6 +633,11 @@ pub fn walk_directories_until(
             }
 
             result.push(file_entry);
+            if result.len().is_multiple_of(WALK_PROGRESS_EVERY)
+                && let Some(last) = result.last()
+            {
+                on_progress(result.len(), &last.path);
+            }
         }
     }
 
@@ -511,8 +669,8 @@ mod tests {
 
     impl HiddenFixture {
         fn new() -> Self {
-            let nanos = SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::SystemTime::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos();
             let root =

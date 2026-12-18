@@ -67,11 +67,12 @@ pub fn compute_char_mask(text: &str) -> u64 {
 }
 
 /// Scores one entry for a parsed pattern. Callers provide the matcher and
-/// scratch buffer so parallel workers can keep their own state.
+/// scratch buffers so parallel workers can keep their own state.
 fn score_entry(
     pattern: &Pattern,
     matcher: &mut Matcher,
     char_buf: &mut Vec<char>,
+    indices: &mut Vec<u32>,
     entry: &FileEntry,
     query_mask: u64,
     match_path: bool,
@@ -81,13 +82,68 @@ fn score_entry(
         return None;
     }
     let path_str = entry.path.to_string_lossy();
-    let utf32 = Utf32Str::new(&path_str, char_buf);
-    let mut final_score = pattern.score(utf32, matcher)?;
-    let name_utf32 = Utf32Str::new(&entry.name, char_buf);
-    if let Some(name_score) = pattern.score(name_utf32, matcher) {
+    let path_score = tight_match(pattern, Utf32Str::new(&path_str, char_buf), matcher, indices)?;
+    let mut final_score = path_score;
+    if let Some(name_score) = tight_match(
+        pattern,
+        Utf32Str::new(&entry.name, char_buf),
+        matcher,
+        indices,
+    ) {
         final_score += name_score * 2;
     }
     Some(final_score)
+}
+
+/// How many characters a fuzzy match may skip inside one pattern atom before
+/// it stops being a near-typo hit.
+///
+/// A fuzzy match is a subsequence match: `m…z` matches `p83-menu-zoom.png`
+/// as surely as it matches `mz.txt`. On a large corpus that turned every
+/// short query into a list of unrelated names (a two-letter `mz` matched
+/// hundreds of files through scattered letters). A typo drops or repeats
+/// one or two characters, so the matched characters of one atom must sit
+/// within `len + slack` character positions of each other. Short atoms get
+/// slack 1 so `m_z` still matches `mz`; longer atoms allow a quarter of
+/// their length (at least one).
+fn allowed_slack(needle_chars: usize) -> usize {
+    (needle_chars / 4).max(1)
+}
+
+/// True when the matched character indices of one atom are contiguous enough
+/// to be a near-typo of the needle rather than letters scattered over the
+/// haystack.
+fn indices_are_tight(indices: &[u32], needle_chars: usize) -> bool {
+    if indices.is_empty() || needle_chars == 0 {
+        return false;
+    }
+    let (mut min, mut max) = (u32::MAX, 0u32);
+    for &index in indices {
+        min = min.min(index);
+        max = max.max(index);
+    }
+    let span = (max - min + 1) as usize;
+    span <= needle_chars + allowed_slack(needle_chars)
+}
+
+/// Scores `pattern` against `haystack` and returns `None` unless every
+/// non-negative atom matched tightly (see [`indices_are_tight`]).
+fn tight_match(
+    pattern: &Pattern,
+    haystack: Utf32Str<'_>,
+    matcher: &mut Matcher,
+    indices: &mut Vec<u32>,
+) -> Option<u32> {
+    let mut total = 0u32;
+    for atom in &pattern.atoms {
+        indices.clear();
+        let score = atom.indices(haystack, matcher, indices)?;
+        if !atom.negative && !indices_are_tight(indices, atom.needle_text().len()) {
+            return None;
+        }
+        total += u32::from(score);
+    }
+    Some(total)
 }
 
 pub struct FuzzySearcher {
@@ -133,11 +189,25 @@ impl FuzzySearcher {
                 candidate_indices
                     .par_iter()
                     .map_init(
-                        || (Matcher::new(Config::DEFAULT.match_paths()), Vec::new()),
-                        |(matcher, char_buf), &orig_idx| {
+                        || {
+                            (
+                                Matcher::new(Config::DEFAULT.match_paths()),
+                                Vec::new(),
+                                Vec::new(),
+                            )
+                        },
+                        |(matcher, char_buf, indices), &orig_idx| {
                             all_entries.get(orig_idx).and_then(|entry| {
-                                score_entry(&pattern, matcher, char_buf, entry, query_mask, match_path)
-                                    .map(|score| (orig_idx, score))
+                                score_entry(
+                                    &pattern,
+                                    matcher,
+                                    char_buf,
+                                    indices,
+                                    entry,
+                                    query_mask,
+                                    match_path,
+                                )
+                                .map(|score| (orig_idx, score))
                             })
                         },
                     )
@@ -146,6 +216,7 @@ impl FuzzySearcher {
             })
         } else {
             let mut char_buf = Vec::new();
+            let mut indices = Vec::new();
             let mut scored = Vec::new();
             for &orig_idx in candidate_indices {
                 let Some(entry) = all_entries.get(orig_idx) else {
@@ -155,6 +226,7 @@ impl FuzzySearcher {
                     &pattern,
                     &mut self.matcher,
                     &mut char_buf,
+                    &mut indices,
                     entry,
                     query_mask,
                     match_path,
@@ -284,6 +356,68 @@ mod tests {
     }
 
     #[test]
+    fn scattered_subsequence_letters_are_not_a_fuzzy_match() {
+        // A two-letter query is a subsequence of a huge share of file names:
+        // `mz` "matched" menu-zoom, amzn, Magzine and Zk-SNARKs and pushed
+        // the real pinyin-initial hits (民主.md) to the bottom of the list.
+        // Only tight (near-typo) matches belong in the fuzzy tier.
+        let entries: Vec<FileEntry> = [
+            "p83-menu-zoom.png",
+            "amzn.json",
+            "Magzine",
+            "mz_notes.md",
+            "mz.py",
+        ]
+        .into_iter()
+        .map(entry)
+        .collect();
+        let candidates: Vec<usize> = (0..entries.len()).collect();
+        let mut searcher = FuzzySearcher::new();
+        let results = searcher.search("mz", &entries, &candidates, 50);
+        let names: Vec<&str> = results
+            .iter()
+            .map(|&(idx, _)| entries[idx].name.as_str())
+            .collect();
+        // Contiguous "mz" still matches (mz_notes.md, mz.py, amzn.json);
+        // scattered m…z across a longer name does not.
+        assert!(
+            names.contains(&"mz_notes.md") && names.contains(&"mz.py"),
+            "contiguous matches must stay, got {names:?}"
+        );
+        assert!(
+            !names.contains(&"p83-menu-zoom.png") && !names.contains(&"Magzine"),
+            "scattered subsequences must not match, got {names:?}"
+        );
+    }
+
+    #[test]
+    fn near_typo_still_matches_a_dropped_or_repeated_letter() {
+        // The tier exists for typos: one dropped letter keeps the matched
+        // characters within the allowed span, so these still match.
+        let entries: Vec<FileEntry> = ["settings.json", "receive.rs", "Cargo.toml"]
+            .into_iter()
+            .map(entry)
+            .collect();
+        let candidates: Vec<usize> = (0..entries.len()).collect();
+        let mut searcher = FuzzySearcher::new();
+        for (query, expected) in [
+            ("setings", "settings.json"),
+            ("recive", "receive.rs"),
+            ("carg", "Cargo.toml"),
+        ] {
+            let results = searcher.search(query, &entries, &candidates, 50);
+            let names: Vec<&str> = results
+                .iter()
+                .map(|&(idx, _)| entries[idx].name.as_str())
+                .collect();
+            assert!(
+                names.contains(&expected),
+                "query {query:?} should still match {expected}, got {names:?}"
+            );
+        }
+    }
+
+    #[test]
     fn char_bloom_prefilter_keeps_valid_matches() {
         let entries = fixture();
         let candidates: Vec<usize> = (0..entries.len()).collect();
@@ -338,9 +472,11 @@ mod tests {
         let mut searcher = FuzzySearcher::new();
 
         // Reference scan without the prefilter: every entry the matcher would
-        // accept is expected to survive the char-bloom check and reach scoring.
+        // accept (including the tightness gate) is expected to survive the
+        // char-bloom check and reach scoring.
         let mut matcher = Matcher::new(Config::DEFAULT.match_paths());
         let mut buf = Vec::new();
+        let mut indices = Vec::new();
 
         for &(query, _) in CASES {
             let query_mask = compute_char_mask(query);
@@ -349,12 +485,20 @@ mod tests {
             let mut expected_matches = Vec::new();
             for (idx, entry) in entries.iter().enumerate() {
                 let path = entry.path.to_string_lossy();
-                let accepted = pattern
-                    .score(Utf32Str::new(&path, &mut buf), &mut matcher)
-                    .is_some()
-                    || pattern
-                        .score(Utf32Str::new(&entry.name, &mut buf), &mut matcher)
-                        .is_some();
+                let accepted = tight_match(
+                    &pattern,
+                    Utf32Str::new(&path, &mut buf),
+                    &mut matcher,
+                    &mut indices,
+                )
+                .is_some()
+                    || tight_match(
+                        &pattern,
+                        Utf32Str::new(&entry.name, &mut buf),
+                        &mut matcher,
+                        &mut indices,
+                    )
+                    .is_some();
                 if accepted && entry.char_bloom & query_mask == query_mask {
                     expected_matches.push(idx);
                 }

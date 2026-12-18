@@ -1216,15 +1216,37 @@ impl SearchDispatcher {
             };
         }
 
-        // 3. Tier 1: Fuzzy filename search (< 5ms)
+        // 3. Tier 1: Name search — pinyin side table first, then fuzzy filename.
+        //
+        // The pinyin table runs before fuzzy so its hits take the top ranks of
+        // the name tier: an ASCII query that spells a Chinese filename's
+        // pinyin initials or full pinyin (mz → 民主.md, 民族.md) is a name hit,
+        // not a fuzzy guess. Fuzzy subsequence matches used to be inserted
+        // first and pushed those hits to the bottom of the list.
         let mut fuzzy_ranks: HashMap<usize, usize> = HashMap::new();
+        let mut pinyin_hits = 0usize;
         if !fuzzy_text.is_empty() {
+            if pinyin_search_enabled() && pinyin::is_pinyin_query(&fuzzy_text) {
+                for orig_idx in
+                    pinyin::search_pinyin(&fuzzy_text, &entries, generation, limit * 3)
+                {
+                    if candidate_set.contains(orig_idx) && !fuzzy_ranks.contains_key(&orig_idx) {
+                        let next_rank = fuzzy_ranks.len() + 1;
+                        fuzzy_ranks.insert(orig_idx, next_rank);
+                    }
+                }
+                pinyin_hits = fuzzy_ranks.len();
+            }
+
             let mut fuzzy_searcher = FuzzySearcher::new();
             // Search across candidate entries by index (no clone needed)
             let fuzzy_matches =
                 fuzzy_searcher.search(&fuzzy_text, &entries, &candidate_indices, limit * 3);
-            for (rank, (orig_idx, _score)) in fuzzy_matches.into_iter().enumerate() {
-                fuzzy_ranks.insert(orig_idx, rank + 1);
+            for (orig_idx, _score) in fuzzy_matches {
+                if !fuzzy_ranks.contains_key(&orig_idx) {
+                    let next_rank = fuzzy_ranks.len() + 1;
+                    fuzzy_ranks.insert(orig_idx, next_rank);
+                }
             }
 
             // 3a. Query-side variant expansion: a simplified term also matches
@@ -1251,21 +1273,6 @@ impl SearchDispatcher {
                     }
                     if scans >= MAX_VARIANT_SCANS {
                         break;
-                    }
-                }
-            }
-
-            // 3b. Pinyin side table: full pinyin (substring) and initials
-            // (prefix) matching for Chinese file names. Only runs for
-            // ASCII alphanumeric queries; the table is built lazily and keyed
-            // by the metadata generation.
-            if pinyin_search_enabled() && pinyin::is_pinyin_query(&fuzzy_text) {
-                for orig_idx in
-                    pinyin::search_pinyin(&fuzzy_text, &entries, generation, limit * 3)
-                {
-                    if candidate_set.contains(orig_idx) && !fuzzy_ranks.contains_key(&orig_idx) {
-                        let next_rank = fuzzy_ranks.len() + 1;
-                        fuzzy_ranks.insert(orig_idx, next_rank);
                     }
                 }
             }
@@ -1459,6 +1466,12 @@ impl SearchDispatcher {
                 crate::query::router::QueryRoute::ContentPhrase => (0.8, 1.3, 1.0, 0.6),
                 crate::query::router::QueryRoute::SemanticSearch => (0.8, 1.0, 1.5, 1.2),
                 crate::query::router::QueryRoute::VisualSearch => (0.8, 0.6, 1.0, 2.0),
+                // A query that spelled a Chinese filename's pinyin initials or
+                // full pinyin is a name query, even without the `_`/`.`/
+                // camelCase marks the router looks for. Weight the name tier
+                // like NameCode so `mz` keeps 民主.md / 民族.md above a
+                // content-only BM25 hit on the same two letters in a PDF.
+                _ if pinyin_hits > 0 => (1.3, 0.8, 0.8, 0.5),
                 _ => (1.0, 1.0, 1.0, 0.8),
             };
 
@@ -2868,6 +2881,101 @@ mod tests {
                 "pinyin query {query:?} should find the Chinese-named file, got {paths:?}"
             );
         }
+    }
+
+    #[test]
+    fn pinyin_initials_outrank_content_only_and_loose_fuzzy_hits() {
+        // Regression for the "mz" query on the real library: content-only BM25
+        // hits on the two-letter token (annual-report PDFs, score ~1.0) and
+        // loosely scattered fuzzy subsequences (p83-menu-zoom.png) filled the
+        // list while 民主.md / 民族.md sat at #448.
+        use crate::indexer::metadata_db::MetadataDb;
+
+        let temp = temp_index("mz-ranking");
+        let index = temp.index.as_ref().unwrap();
+        let db = MetadataDb::open_in_dir(&temp.dir).expect("open metadata db");
+
+        let mut id = 1u64;
+        // Chinese file names whose pinyin initials start with "mz".
+        let mut chinese: Vec<String> = ["民主.md", "民族.md", "美洲.md", "名著.md", "明治维新.md"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        for i in 1..=15 {
+            chinese.push(format!("毛泽东思想万岁{i}.md"));
+        }
+        let mut docs: Vec<(String, String, &str)> = chinese
+            .iter()
+            .map(|name| (format!("/tmp/kensaku/vault/{name}"), name.clone(), ""))
+            .collect();
+        // Only matches "mz" as scattered letters across the name.
+        docs.push((
+            "/tmp/kensaku/vault/p83-menu-zoom.png".to_string(),
+            "p83-menu-zoom.png".to_string(),
+            "",
+        ));
+        // Content-only matches: the token "mz" is in the report text, not in
+        // the file name.
+        for i in 0..24 {
+            let name = format!("601658_{:04}.pdf", 2000 + i);
+            docs.push((
+                format!("/tmp/kensaku/vault/{name}"),
+                name,
+                "balance sheet mz total assets mz",
+            ));
+        }
+
+        for (path, name, body) in &docs {
+            let ext: Option<&'static str> = if name.ends_with(".md") {
+                Some("md")
+            } else if name.ends_with(".pdf") {
+                Some("pdf")
+            } else if name.ends_with(".png") {
+                Some("png")
+            } else {
+                None
+            };
+            index
+                .add_or_update(Path::new(path), name, body, 0, 0, ext)
+                .expect("add doc");
+            let mut item = entry(id, path, name);
+            item.extension = ext;
+            item.char_bloom = crate::search::fuzzy::compute_char_mask(name);
+            db.upsert(&item).expect("insert entry");
+            id += 1;
+        }
+        index.commit().unwrap();
+        let metadata = MetadataStore::with_db(db);
+
+        let response = SearchDispatcher::search_response_fast(
+            "mz",
+            &metadata,
+            &temp.index,
+            None,
+            false,
+            40,
+            0,
+        );
+        let names: Vec<&str> = response
+            .results
+            .iter()
+            .map(|r| r.filename.as_str())
+            .collect();
+
+        let top10: Vec<&str> = names.iter().take(10).copied().collect();
+        assert!(
+            top10.contains(&"民主.md"),
+            "民主.md must be in the top 10 for `mz`, got {top10:?}"
+        );
+        let top20: Vec<&str> = names.iter().take(20).copied().collect();
+        assert!(
+            !top20.iter().any(|name| name.ends_with(".pdf")),
+            "content-only PDF hits must stay out of the top 20 for `mz`, got {top20:?}"
+        );
+        assert!(
+            !names.contains(&"p83-menu-zoom.png"),
+            "scattered-letter subsequence must not be a fuzzy hit, got {names:?}"
+        );
     }
 
     #[test]

@@ -391,6 +391,12 @@ pub fn stats_for(indexer: &crate::indexer::IndexerManager) -> Result<serde_json:
         .as_ref()
         .map(|index| index.num_docs())
         .unwrap_or(0);
+    let deleted_docs = indexer
+        .content_index
+        .read()
+        .as_ref()
+        .map(|index| index.deleted_docs())
+        .unwrap_or(0);
 
     let metadata_db_bytes = config_prefixed_bytes("metadata.db", false);
     let tantivy_bytes = dir_size_bytes(&KensakuConfig::index_dir());
@@ -403,6 +409,7 @@ pub fn stats_for(indexer: &crate::indexer::IndexerManager) -> Result<serde_json:
         metadata_db_bytes,
         metadata_free_bytes,
         files,
+        deleted_docs,
     );
     let vector_bytes = {
         let db = indexer.metadata.read().db();

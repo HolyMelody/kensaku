@@ -110,12 +110,16 @@ pub const REBUILD_BYTES_PER_FILE: u64 = 512 * 1024;
 ///
 /// The rules are deliberately conservative: a rebuild means re-extracting
 /// every document, which costs far more than living with a slightly fat index.
-/// Only a clearly bloated index (large per-file average) is called out.
+/// Only a clearly bloated index (large per-file average) that *also* still
+/// carries superseded documents is called out: a library of large books
+/// legitimately averages hundreds of KiB per file with zero deleted
+/// documents, and rebuilding it reclaims nothing.
 pub fn assess_index_health(
     tantivy_bytes: u64,
     metadata_bytes: u64,
     metadata_free_bytes: u64,
     files: u64,
+    deleted_docs: u64,
 ) -> IndexHealth {
     let per_file = if files > 0 {
         tantivy_bytes / files
@@ -135,16 +139,17 @@ pub fn assess_index_health(
         };
     }
 
-    if files >= HEALTH_MIN_FILES && per_file > REBUILD_BYTES_PER_FILE {
+    if files >= HEALTH_MIN_FILES && per_file > REBUILD_BYTES_PER_FILE && deleted_docs > 0 {
         return IndexHealth {
             state: "rebuild",
             advice: format!(
-                "content index averages {} KiB per file over {} files ({} MiB total), which \
-                 suggests superseded segments; a rebuild re-extracts everything, so schedule \
-                 it for idle time",
+                "content index averages {} KiB per file over {} files ({} MiB total) and \
+                 holds {} superseded document(s); a rebuild re-extracts everything, so \
+                 schedule it for idle time",
                 per_file / 1024,
                 files,
                 tantivy_bytes / (1024 * 1024),
+                deleted_docs,
             ),
         };
     }
@@ -435,5 +440,24 @@ mod tests {
         assert!(to_remove.iter().all(|p| !p.ends_with("index.legacy-300")));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn health_flags_rebuild_only_when_superseded_docs_exist() {
+        // A library of large books: 546 KiB/file with zero deleted documents
+        // is simply big content, not a bloated index — rebuilding reclaims
+        // nothing.
+        let big_live = assess_index_health(12_800 * 1024 * 1024, 8 * 1024 * 1024, 0, 24_000, 0);
+        assert_eq!(big_live.state, "ok");
+
+        // Same size, but the index still carries deleted copies -> rebuild.
+        let big_deleted =
+            assess_index_health(12_800 * 1024 * 1024, 8 * 1024 * 1024, 0, 24_000, 900);
+        assert_eq!(big_deleted.state, "rebuild");
+        assert!(big_deleted.advice.contains("900 superseded"));
+
+        // Small indexes never trigger a rebuild advice.
+        let small = assess_index_health(4 * 1024 * 1024, 1024 * 1024, 0, 400, 10);
+        assert_eq!(small.state, "ok");
     }
 }

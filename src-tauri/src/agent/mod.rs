@@ -306,6 +306,7 @@ impl HeadlessIndex {
         }
 
         let content_docs = self.content.as_ref().map(|c| c.num_docs()).unwrap_or(0);
+        let deleted_docs = self.content.as_ref().map(|c| c.deleted_docs()).unwrap_or(0);
         let tantivy_bytes = dir_size_bytes(&self.dir.join("index"));
         let metadata_bytes = prefixed_file_bytes(&self.dir, "metadata.db");
         let index_bytes = tantivy_bytes.saturating_add(metadata_bytes);
@@ -319,6 +320,7 @@ impl HeadlessIndex {
             metadata_bytes,
             metadata_free_bytes,
             files,
+            deleted_docs,
         );
         let last_reconcile = last_modified_secs(&[
             self.dir.join("metadata.db"),

@@ -120,8 +120,13 @@ fn push_index(map: &mut HashMap<String, Vec<EntryId>>, key: String, idx: EntryId
 ///
 /// The table is built on first use and rebuilt whenever `generation` differs
 /// from the cached generation (or the entry slice itself is a different one).
-/// Non-pinyin queries return an empty result without touching the cache. Hits
-/// are returned sorted by entry index and truncated to `limit`.
+/// Non-pinyin queries return an empty result without touching the cache.
+///
+/// Hits are ranked by how tightly the query matches, not by directory order:
+/// an initials key equal to the query first, then initials-prefix hits, then
+/// full-pinyin hits. Within a class a shorter key is a closer match, so `mz`
+/// puts `民主.md` (`mzmd`) ahead of a 30-character title that also starts
+/// with `mz`. The result is truncated to `limit`.
 pub fn search_pinyin(
     query: &str,
     entries: &[FileEntry],
@@ -151,25 +156,39 @@ pub fn search_pinyin(
     }
 
     let index = cache.as_ref().expect("index freshly built");
-    let mut hits: Vec<EntryId> = Vec::new();
+    // (match class, key length in chars, entry id). Class order:
+    // 0 initials == query, 1 initials prefix, 2 full pinyin contains.
+    let mut ranked: Vec<(u8, usize, EntryId)> = Vec::new();
 
-    for (key, ids) in &index.full {
-        if key.contains(&q) {
-            hits.extend_from_slice(ids);
-        }
-    }
     for (key, ids) in &index.initials {
-        if key.starts_with(&q) {
-            hits.extend_from_slice(ids);
+        let class = if key == &q {
+            0
+        } else if key.starts_with(&q) {
+            1
+        } else {
+            continue;
+        };
+        let key_len = key.chars().count();
+        for &id in ids {
+            ranked.push((class, key_len, id));
+        }
+    }
+    for (key, ids) in &index.full {
+        if !key.contains(&q) {
+            continue;
+        }
+        let key_len = key.chars().count();
+        for &id in ids {
+            ranked.push((2, key_len, id));
         }
     }
 
-    hits.sort_unstable();
-    hits.dedup();
-    if hits.len() > limit {
-        hits.truncate(limit);
-    }
-    hits.into_iter().map(|id| id as usize).collect()
+    // Keep the best class per entry, then order by (class, key length, id).
+    ranked.sort_unstable_by(|a, b| a.2.cmp(&b.2).then(a.0.cmp(&b.0)).then(a.1.cmp(&b.1)));
+    ranked.dedup_by_key(|x| x.2);
+    ranked.sort_unstable();
+    ranked.truncate(limit);
+    ranked.into_iter().map(|(_, _, id)| id as usize).collect()
 }
 
 #[cfg(test)]
@@ -235,8 +254,9 @@ mod tests {
 
         // Full pinyin substring: 年度报告 -> niandubaogao2026pdf.
         assert_eq!(search_pinyin("niandubaogao", &entries, generation, 200), vec![0]);
-        // Full pinyin substring shared by both Chinese-named entries.
-        assert_eq!(search_pinyin("baogao", &entries, generation, 200), vec![0, 1]);
+        // Full pinyin substring shared by both Chinese-named entries; ties
+        // break on the shorter key, so 报告模板 (baogaomobandocx) comes first.
+        assert_eq!(search_pinyin("baogao", &entries, generation, 200), vec![1, 0]);
         // Initials prefix: 年度报告 -> ndbg2026pdf.
         assert_eq!(search_pinyin("ndbg", &entries, generation, 200), vec![0]);
         // ASCII name matched through the ASCII key path.
@@ -259,18 +279,34 @@ mod tests {
         entries.push(entry("报告汇总.xlsx")); // full key baogaohuizongxlsx
         let generation = 102;
 
+        // Shorter keys are tighter matches: 报告模板 (baogaomobandocx, 15),
+        // 报告汇总 (baogaohuizongxlsx, 17), 年度报告 (niandubaogao2026pdf, 20).
         let unlimited = search_pinyin("baogao", &entries, generation, 200);
-        assert_eq!(unlimited, vec![0, 1, 3]);
+        assert_eq!(unlimited, vec![1, 3, 0]);
 
         let limited = search_pinyin("baogao", &entries, generation, 1);
-        assert_eq!(limited, vec![0]);
+        assert_eq!(limited, vec![1]);
+    }
+
+    #[test]
+    fn shorter_initials_key_ranks_first() {
+        // The "mz" query: 民主.md (initials "mzmd") must beat a long title that
+        // also starts with mz (毛泽东思想万岁 -> "mzdsxwwspdf").
+        let entries = vec![
+            entry("毛泽东思想万岁.pdf"),
+            entry("民主.md"),
+            entry("民族.md"),
+        ];
+        let hits = search_pinyin("mz", &entries, 300, 200);
+        assert_eq!(hits, vec![1, 2, 0]);
     }
 
     #[test]
     fn table_is_rebuilt_when_generation_changes() {
         let first = fixture();
         let gen_a = 200;
-        assert_eq!(search_pinyin("baogao", &first, gen_a, 200), vec![0, 1]);
+        // Shorter key first: 报告模板 (baogaomobandocx) before 年度报告 (niandubaogao2026pdf).
+        assert_eq!(search_pinyin("baogao", &first, gen_a, 200), vec![1, 0]);
 
         // New generation with a completely different entry list: the stale
         // table must be discarded and rebuilt from the new entries.
