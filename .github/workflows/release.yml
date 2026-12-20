@@ -27,11 +27,6 @@ jobs:
   bundle:
     name: Bundles (${{ matrix.platform }})
     runs-on: ${{ matrix.platform }}
-    env:
-      # Tauri signs every updater artifact with this minisign key. An empty
-      # secret fails the bundle step instead of publishing an unsigned update.
-      TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
     strategy:
       fail-fast: false
       matrix:
@@ -59,7 +54,7 @@ jobs:
             ort_platform: win-arm64
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       # `createUpdaterArtifacts` makes the bundler sign every updater artifact.
       # Fail before the long build if the key is missing, instead of publishing
@@ -118,12 +113,12 @@ jobs:
             wget \
             file
 
-      - uses: oven-sh/setup-bun@v2
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: latest
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: >-
             ${{
@@ -133,7 +128,7 @@ jobs:
             }}
 
       - name: Cache Rust build
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: src-tauri -> target
           key: bundle-${{ matrix.platform }}
@@ -190,7 +185,7 @@ jobs:
       - name: Upload unsigned app binary
         if: runner.os == 'Windows'
         id: upload-app
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: sign-app-${{ matrix.arch }}
           path: signing/app
@@ -198,7 +193,7 @@ jobs:
 
       - name: Sign app binary
         if: runner.os == 'Windows'
-        uses: signpath/github-action-submit-signing-request@v3
+        uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb # v3
         with:
           api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
           organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
@@ -241,6 +236,11 @@ jobs:
       # needed. MSI and portable installs are excluded at runtime (see
       # `updater_supported`).
       - name: Bundle installers
+        env:
+          # Only the bundling/signing steps get the updater signing key; fetched
+          # tools and the build steps above must never see it.
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: bunx tauri bundle ${{ runner.os == 'Windows' && '--no-binary-patching' || '' }} ${{ matrix.args }}
 
       - name: Prepare installers for signing
@@ -256,7 +256,7 @@ jobs:
       - name: Upload unsigned installers
         if: runner.os == 'Windows'
         id: upload-installers
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: sign-installers-${{ matrix.arch }}
           path: signing/installers
@@ -264,7 +264,7 @@ jobs:
 
       - name: Sign installers
         if: runner.os == 'Windows'
-        uses: signpath/github-action-submit-signing-request@v3
+        uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb # v3
         with:
           api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
           organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
@@ -310,6 +310,9 @@ jobs:
       - name: Re-sign Windows updater artifact
         if: runner.os == 'Windows'
         shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           $nsis = @(Get-ChildItem src-tauri\target\release\bundle\nsis -Filter '*-setup.exe' -File)
           if ($nsis.Count -ne 1) { throw "expected exactly one NSIS installer, found $($nsis.Count)" }
@@ -368,7 +371,7 @@ jobs:
           Write-Output "staged $($zip.Name) ($([math]::Round($zip.Length / 1MB, 1)) MB)"
 
       - name: Upload bundles
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ${{ matrix.artifact }}
           path: |
@@ -398,7 +401,7 @@ jobs:
             target: aarch64-pc-windows-msvc
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       # Same mandatory check as the bundle job: the Windows CLI binaries are
       # what users run from a terminal, so they are signed too.
@@ -437,17 +440,17 @@ jobs:
             wget \
             file
 
-      - uses: oven-sh/setup-bun@v2
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: latest
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: ${{ matrix.target }}
 
       - name: Cache Rust build
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: cli -> target
           key: cli-${{ matrix.platform }}
@@ -500,7 +503,7 @@ jobs:
       - name: Upload unsigned CLI for signing
         if: runner.os == 'Windows'
         id: upload-cli
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: sign-cli-${{ matrix.artifact }}
           path: dist/kensaku-cli-windows-*.exe
@@ -508,7 +511,7 @@ jobs:
 
       - name: Sign CLI
         if: runner.os == 'Windows'
-        uses: signpath/github-action-submit-signing-request@v3
+        uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb # v3
         with:
           api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
           organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
@@ -543,7 +546,7 @@ jobs:
           }
 
       - name: Upload CLI
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ${{ matrix.artifact }}
           path: dist/kensaku-cli-*
@@ -568,13 +571,13 @@ jobs:
       # `clean: true`, which wipes the workspace and deletes the downloaded
       # artifacts (this is what broke the v1.0.1 release runs).
       - name: Checkout (for release notes generation)
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       # Only the final artifacts: the `sign-*` intermediates contain the
       # unsigned files that SignPath needs, and must never be staged as
       # release assets.
       - name: Download build artifacts
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           path: artifacts
           pattern: kensaku-*

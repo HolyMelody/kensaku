@@ -20,6 +20,19 @@ versioning: [SemVer](https://semver.org/).
   user, so changes elsewhere under the same root went unnoticed until a manual
   re-index. That directory is now skipped with a log line and the rest of the
   tree is still watched.
+- **Agent scope is enforced on every transport, not just the MCP tools.** The
+  daemon search RPC and loopback HTTP `GET /search` now reject caller-supplied
+  `in:` scopes outside `agent_scoped_roots`, compose the configured roots in,
+  and post-filter results. Daemon `get_snippets` applies the same scope,
+  credential denylist and index-membership checks as `read_snippet`.
+- **`open_file` only opens indexed files.** The desktop command refuses paths
+  that are not part of the index instead of handing an arbitrary webview path to
+  the OS opener.
+- **Local daemon and HTTP tokens come from the OS CSPRNG.** Legacy pid/timestamp
+  tokens are rotated on load.
+- **Release and CI hardening.** The macOS ONNX Runtime extraction step verifies
+  the 7-Zip archive checksum, the updater signing key is only exposed to the
+  bundling/signing steps, and all GitHub Actions are pinned to commit SHAs.
 
 ## [1.0.20] — 2026-11-25
 

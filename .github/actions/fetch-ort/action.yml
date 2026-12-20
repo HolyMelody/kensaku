@@ -55,11 +55,15 @@ runs:
         echo "1985891ec5884ea2e3448e506bd6f240b083c67c7a957f26cba6eb8f60f72c28  $dmg" | shasum -a 256 -c -
         # hdiutil refuses to attach this image on the hosted runner
         # ("attach canceled"), so unpack the dmg with 7-Zip instead.
+        # Pin the extractor archive too: this step runs in the release bundle
+        # job, where the updater signing key is present.
         seven="$RUNNER_TEMP/7z"
         mkdir -p "$seven"
-        curl -fsSL --retry 3 -o "$RUNNER_TEMP/7z.tar.xz" \
+        archive="$RUNNER_TEMP/7z.tar.xz"
+        curl -fsSL --retry 3 -o "$archive" \
           "https://www.7-zip.org/a/7z2501-mac.tar.xz"
-        tar -xf "$RUNNER_TEMP/7z.tar.xz" -C "$seven"
+        echo "26aa75bc262bb10bf0805617b95569c3035c2c590a99f7db55c7e9607b2685e0  $archive" | shasum -a 256 -c -
+        tar -xf "$archive" -C "$seven"
         "$seven/7zz" x -y -o"$RUNNER_TEMP/kensaku-dmg" "$dmg" >/dev/null
         dylib="$(find "$RUNNER_TEMP/kensaku-dmg" -name libonnxruntime.dylib -print -quit)"
         if [ -z "$dylib" ]; then

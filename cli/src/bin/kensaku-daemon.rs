@@ -34,24 +34,8 @@ fn token_path(config_dir: &Path) -> PathBuf {
 }
 
 fn ensure_token(config_dir: &Path) -> std::io::Result<String> {
-    let path = token_path(config_dir);
-    if let Ok(existing) = fs::read_to_string(&path) {
-        let t = existing.trim().to_string();
-        if !t.is_empty() {
-            return Ok(t);
-        }
-    }
-    // Generate a simple token from random-ish bytes using process id + time.
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let token = format!("{:x}-{:x}", std::process::id(), nanos);
-    fs::write(&path, &token)?;
-    #[cfg(unix)]
-    let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
-    Ok(token)
+    kensaku_lib::agent::ensure_connection_token(&token_path(config_dir))
+        .map_err(std::io::Error::other)
 }
 
 #[cfg(unix)]
@@ -213,6 +197,27 @@ fn is_indexed(manager: &Arc<IndexerManager>, path: &str) -> bool {
         || std::fs::canonicalize(requested)
             .ok()
             .is_some_and(|canonical| metadata.get(&canonical).is_some())
+}
+
+/// The agent access policy from the daemon's current configuration. The
+/// daemon is reachable by every local token holder (GUI, CLI and MCP), so
+/// post-MCP transports must enforce the same roots/denylist rules.
+fn agent_policy(manager: &Arc<IndexerManager>) -> kensaku_lib::agent::AgentPolicy {
+    let cfg = manager.config.read();
+    kensaku_lib::agent::AgentPolicy {
+        roots: cfg.agent_scoped_roots.clone(),
+        excluded_extensions: cfg.excluded_extensions.clone(),
+    }
+}
+
+/// Paths from a snippet batch that the agent policy permits and that are
+/// actually indexed. Denied entries are dropped, so a batch fails closed.
+fn allowed_snippet_paths(manager: &Arc<IndexerManager>, paths: Vec<String>) -> Vec<String> {
+    let policy = agent_policy(manager);
+    kensaku_lib::agent::filter_agent_read_paths(&policy.roots, &policy.excluded_extensions, paths)
+        .into_iter()
+        .filter(|path| is_indexed(manager, path))
+        .collect()
 }
 
 fn handle_client(stream: LocalSocketStream, token: &str, manager: &Arc<IndexerManager>) {
@@ -386,15 +391,21 @@ fn handle_client(stream: LocalSocketStream, token: &str, manager: &Arc<IndexerMa
                     .get("snippets")
                     .and_then(Value::as_bool)
                     .unwrap_or(true);
-                if let Some(start_after) = params.get("start_after").and_then(|v| v.as_str()) {
-                    manager
-                        .search_page_after(query, limit, start_after, with_snippets)
-                        .and_then(|r| serde_json::to_value(r).map_err(|e| e.to_string()))
-                } else {
-                    manager
-                        .search_page(query, limit, offset, with_snippets)
-                        .and_then(|r| serde_json::to_value(r).map_err(|e| e.to_string()))
-                }
+                let policy = agent_policy(manager);
+                policy.scope_query(query).and_then(|query| {
+                    let response = if let Some(start_after) =
+                        params.get("start_after").and_then(|v| v.as_str())
+                    {
+                        manager.search_page_after(&query, limit, start_after, with_snippets)
+                    } else {
+                        manager.search_page(&query, limit, offset, with_snippets)
+                    }?;
+                    let mut response = response;
+                    response
+                        .results
+                        .retain(|result| policy.path_allowed(&result.path));
+                    serde_json::to_value(response).map_err(|e| e.to_string())
+                })
             }
             "get_snippets" => {
                 let paths: Vec<String> = params
@@ -408,6 +419,7 @@ fn handle_client(stream: LocalSocketStream, token: &str, manager: &Arc<IndexerMa
                     })
                     .unwrap_or_default();
                 let query = params.get("query").and_then(|v| v.as_str()).unwrap_or("");
+                let paths = allowed_snippet_paths(manager, paths);
                 serde_json::to_value(kensaku_lib::commands::compute_snippets(paths, query))
                     .map_err(|e| e.to_string())
             }

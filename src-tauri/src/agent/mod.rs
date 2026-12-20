@@ -611,6 +611,22 @@ impl AgentPolicy {
     pub fn query_scopes(&self, requested: Option<&str>) -> Result<Vec<String>, String> {
         agent_scope_paths(&self.roots, requested)
     }
+
+    /// Validates caller-supplied `in:` scopes and composes the configured
+    /// roots into a raw query. Used by transports that accept a raw query
+    /// string (the daemon search RPC and the HTTP `GET /search` endpoint):
+    /// they cannot trust the caller to have gone through the MCP tool layer.
+    pub fn scope_query(&self, raw_query: &str) -> Result<String, String> {
+        self.validate_query_scope(raw_query)?;
+        let scope_paths = self.query_scopes(None)?;
+        Ok(compose_query_scoped(
+            raw_query,
+            &scope_paths,
+            None,
+            None,
+            false,
+        ))
+    }
 }
 
 /// Applies the configured agent-scope roots to an optional requested path.
@@ -819,6 +835,22 @@ pub fn agent_read_allowed(roots: &[String], excluded_extensions: &[String], path
             }))
 }
 
+/// Filters a batch of requested paths to those the direct-read policy permits.
+///
+/// Callers must still require index membership for each surviving path; this
+/// applies the scope roots, credential rules and excluded extensions that
+/// `read_snippet` enforces.
+pub fn filter_agent_read_paths(
+    roots: &[String],
+    excluded_extensions: &[String],
+    paths: impl IntoIterator<Item = String>,
+) -> Vec<String> {
+    paths
+        .into_iter()
+        .filter(|path| agent_read_allowed(roots, excluded_extensions, path))
+        .collect()
+}
+
 /// Composes a Kensaku query from a base query plus one or more scope paths.
 ///
 /// Like [`compose_query`], but every scope path becomes an `in:"..."` token
@@ -903,17 +935,42 @@ pub fn truncate_chars(text: &str, max_chars: usize) -> String {
     text.chars().take(max_chars).collect()
 }
 
-/// Random-enough token for a loopback-only local socket or HTTP endpoint.
-///
-/// Not cryptographic: the threat model is other local processes, and the
-/// token file is 0600. Same scheme the daemon uses for its socket token.
-pub fn new_connection_token() -> String {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    format!("{:x}-{:x}", std::process::id(), nanos)
+/// Length of the bearer tokens used by the loopback daemon and HTTP server.
+/// 32 random bytes, hex encoded.
+pub const CONNECTION_TOKEN_HEX_LEN: usize = 64;
+
+/// Generates a bearer token for a loopback-only local socket or HTTP endpoint
+/// from the OS CSPRNG. The daemon and HTTP server share this so local clients
+/// cannot predict a token from the process id and wall clock.
+pub fn new_connection_token() -> Result<String, String> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).map_err(|e| format!("OS random generator failed: {e}"))?;
+    Ok(hex::encode(bytes))
+}
+
+/// Whether `token` uses the current 32-byte random-token format. Tokens
+/// written by older builds (pid + timestamp) are rotated when loaded.
+pub fn is_current_connection_token(token: &str) -> bool {
+    token.len() == CONNECTION_TOKEN_HEX_LEN && token.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Reads or creates a token file with user-only permissions. A missing,
+/// empty, or legacy-format token is replaced with a fresh CSPRNG token.
+pub fn ensure_connection_token(path: &Path) -> Result<String, String> {
+    if let Ok(existing) = std::fs::read_to_string(path) {
+        let token = existing.trim();
+        if is_current_connection_token(token) {
+            return Ok(token.to_string());
+        }
+    }
+    let token = new_connection_token()?;
+    std::fs::write(path, &token).map_err(|e| format!("write {}: {}", path.display(), e))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(token)
 }
 
 /// Unix timestamp (seconds) used for `as_of` / freshness fields.
@@ -1178,5 +1235,69 @@ mod scope_tests {
 
         // Negated scopes only narrow, so they stay allowed.
         assert!(policy.validate_query_scope("x -in:\"/etc\"").is_ok());
+    }
+
+    #[test]
+    fn scope_query_validates_and_composes_configured_roots() {
+        let root = temp_root("scope-query");
+        let root_string = root.to_string_lossy().into_owned();
+        let policy = AgentPolicy {
+            roots: vec![root_string.clone()],
+            excluded_extensions: Vec::new(),
+        };
+
+        // A raw-query transport must not let the caller widen the scope.
+        assert!(policy.scope_query("needle in:\"/etc\"").is_err());
+
+        let scoped = policy.scope_query("needle").unwrap();
+        assert!(scoped.contains("needle"), "got: {scoped}");
+        assert!(
+            scoped.contains(&format!("in:\"{root_string}\"")),
+            "roots must be composed into the query, got: {scoped}"
+        );
+
+        // Without roots, the query is passed through trimmed and unchanged.
+        assert_eq!(
+            AgentPolicy::default().scope_query("  needle  ").unwrap(),
+            "needle"
+        );
+    }
+
+    #[test]
+    fn batch_read_filter_drops_credentials_and_out_of_scope_paths() {
+        let root = temp_root("batch-read");
+        let roots = vec![root.to_string_lossy().into_owned()];
+        let excluded = vec!["db".to_string()];
+        let allowed = root.join("inside.txt").to_string_lossy().into_owned();
+        let credential = root.join(".env.production").to_string_lossy().into_owned();
+        let outside = "/tmp/kensaku-outside-secret.txt".to_string();
+        let filtered = filter_agent_read_paths(
+            &roots,
+            &excluded,
+            vec![allowed.clone(), credential, outside],
+        );
+        assert_eq!(filtered, vec![allowed]);
+    }
+
+    #[test]
+    fn connection_tokens_are_random_hex_and_legacy_tokens_are_rotated() {
+        let root = temp_root("tokens");
+        let path = root.join("http.token");
+
+        let first = ensure_connection_token(&path).unwrap();
+        assert!(is_current_connection_token(&first));
+        assert_eq!(first.len(), CONNECTION_TOKEN_HEX_LEN);
+        assert!(first.bytes().all(|b| b.is_ascii_hexdigit()));
+
+        // A valid token is reused, not re-randomized on every launch.
+        let second = ensure_connection_token(&path).unwrap();
+        assert_eq!(first, second);
+        assert_ne!(new_connection_token().unwrap(), first);
+
+        // Tokens from the old pid+nanos scheme are replaced.
+        std::fs::write(&path, "1234-abcd").unwrap();
+        let rotated = ensure_connection_token(&path).unwrap();
+        assert!(is_current_connection_token(&rotated));
+        assert_ne!(rotated, "1234-abcd");
     }
 }

@@ -577,7 +577,21 @@ pub async fn set_theme(
 
 #[tauri::command]
 pub async fn open_file(path: String, state: State<'_, AppState>) -> Result<(), String> {
-    state.indexer.metadata.read().record_open(Path::new(&path));
+    let requested = Path::new(&path);
+    // The webview may only ask the OS opener for files the user actually has
+    // in the index; otherwise an injected path could launch an executable or
+    // installer outside the watched folders.
+    let indexed = {
+        let metadata = state.indexer.metadata.read();
+        metadata.get(requested).is_some()
+            || std::fs::canonicalize(requested)
+                .ok()
+                .is_some_and(|canonical| metadata.get(&canonical).is_some())
+    };
+    if !indexed {
+        return Err("Refusing to open a file that is not part of the index".to_string());
+    }
+    state.indexer.metadata.read().record_open(requested);
     open::that(&path).map_err(|e| format!("Failed to open file: {}", e))
 }
 

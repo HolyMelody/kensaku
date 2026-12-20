@@ -28,7 +28,8 @@ with tempfile.TemporaryDirectory(prefix="kensaku-ca-") as tmp:
     cert_hash = subprocess.check_output(["openssl", "x509", "-hash", "-noout", "-in", str(root / "ca.pem")], text=True).strip()
     (certdir / (cert_hash + ".0")).write_bytes((root / "ca.pem").read_bytes())
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), http.server.SimpleHTTPRequestHandler)
-    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.load_cert_chain(root / "server.pem", root / "server.key")
     server.socket = context.wrap_socket(server.socket, server_side=True)
     threading.Thread(target=server.serve_forever, daemon=True).start()
