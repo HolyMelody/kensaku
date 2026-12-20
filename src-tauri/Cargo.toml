@@ -82,7 +82,7 @@ cfb = "0.16"
 # Direct process enumeration for the webview cleanup: taskkill rejects a
 # `PPID eq` filter ("The search filter cannot be recognized"), so the child
 # scan has to run in-process via the Toolhelp32 snapshot API.
-windows = { version = "0.62", features = [
+windows = { version = "0.101", features = [
   "Win32_Foundation",
   "Win32_System_Diagnostics_ToolHelp",
   "Win32_System_ProcessStatus",
