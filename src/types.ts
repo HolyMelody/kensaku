@@ -16,6 +16,8 @@ export interface SearchResult {
   path: string;
   filename: string;
   snippet: string | null;
+  /** True when `snippet` is a window clipped from a longer text/row. */
+  snippet_truncated?: boolean;
   score: number;
   file_size: number;
   modified: number;

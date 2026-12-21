@@ -115,6 +115,12 @@ pub struct SearchResult {
     pub path: String,
     pub filename: String,
     pub snippet: Option<String>,
+    /// True when [`SearchResult::snippet`] is a clipped window of a longer
+    /// text (or of a longer CSV/TSV row). Same meaning as the MCP search
+    /// tool's `snippet_truncated`; defaults to false so old persisted rows and
+    /// callers that never produce snippets stay valid.
+    #[serde(default)]
+    pub snippet_truncated: bool,
     pub score: f64,
     pub file_size: u64,
     pub modified: u64,
@@ -1698,6 +1704,7 @@ impl SearchDispatcher {
                     path: path.to_string_lossy().to_string(),
                     filename: entry.name.clone(),
                     snippet: None,
+                    snippet_truncated: false,
                     score,
                     file_size: entry.size,
                     modified: entry.modified,
@@ -1747,6 +1754,7 @@ impl SearchDispatcher {
                 if let Some(ci) = content_index.as_ref() {
                     if let Some(hit) = ci.snippet_hit(Path::new(&item.path), search_text) {
                         item.snippet = Some(hit.snippet);
+                        item.snippet_truncated = hit.truncated;
                         item.location = Some(MatchLocation {
                             line: hit.location.line,
                             column: hit.location.column,
@@ -2106,6 +2114,7 @@ fn exhaustive_results(
                     path: entry.path.to_string_lossy().to_string(),
                     filename: entry.name.clone(),
                     snippet: None,
+                    snippet_truncated: false,
                     score: 0.0,
                     file_size: entry.size,
                     modified: entry.modified,
@@ -2144,6 +2153,7 @@ fn exhaustive_results(
                 path: cm.path.to_string_lossy().to_string(),
                 filename: entry.name.clone(),
                 snippet: None,
+                snippet_truncated: false,
                 score: cm.score as f64,
                 file_size: entry.size,
                 modified: entry.modified,
@@ -2493,6 +2503,7 @@ mod tests {
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_default(),
             snippet: None,
+            snippet_truncated: false,
             score: 1.0,
             file_size: 1,
             modified: 1,
@@ -3499,6 +3510,7 @@ mod tests {
                     ),
                     filename: format!("file{:07}.{}", index, extension),
                     snippet: None,
+                    snippet_truncated: false,
                     score: 1.0,
                     file_size: (index as u64 % 200) * 1_048_576,
                     modified: now.saturating_sub((index as u64 % 400) * 86_400),

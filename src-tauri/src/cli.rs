@@ -131,7 +131,7 @@ fn run_search(args: &[String]) -> i32 {
     };
 
     if options.json {
-        match serde_json::to_string_pretty(&response) {
+        match render_json(&response) {
             Ok(json) => println!("{}", json),
             Err(e) => {
                 eprintln!("kensaku-cli: could not encode results: {}", e);
@@ -313,7 +313,7 @@ fn run_index(args: &[String]) -> i32 {
     }
 
     if json {
-        match serde_json::to_string_pretty(&last) {
+        match render_json(&last) {
             Ok(encoded) => println!("{}", encoded),
             Err(e) => {
                 eprintln!("kensaku-cli: could not encode state: {}", e);
@@ -363,7 +363,7 @@ fn run_state(args: &[String]) -> i32 {
     };
 
     if json {
-        match serde_json::to_string_pretty(&state) {
+        match render_json(&state) {
             Ok(encoded) => println!("{}", encoded),
             Err(e) => {
                 eprintln!("kensaku-cli: could not encode state: {}", e);
@@ -442,6 +442,42 @@ fn run_serve(args: &[String]) -> i32 {
     }
 }
 
+/// Serialises `value` as pretty JSON that is pure ASCII: every non-ASCII
+/// character is written as a `\uXXXX` escape (a surrogate pair above U+FFFF).
+///
+/// Machine output has to survive a Windows pipe whose reader still decodes
+/// native stdout with the console code page. UTF-8 bytes read as cp936 (GBK)
+/// collapse a snippet like `"亚马逊 \"hi\""` into mojibake and eat the `\` in
+/// `\"` (0x5C is a valid GBK trail byte), leaving an unescaped quote that
+/// breaks the JSON from that record on. ASCII is the same in every one of
+/// those code pages, so escaping keeps `--json` parseable everywhere.
+fn render_json<T: serde::Serialize>(value: &T) -> Result<String, serde_json::Error> {
+    serde_json::to_string_pretty(value).map(|json| escape_non_ascii(&json))
+}
+
+/// Replaces every non-ASCII scalar in `json` with its `\uXXXX` escape.
+///
+/// Only called on `serde_json` output, where anything outside a string literal
+/// is ASCII already; inside a string, a `\uXXXX` escape is as valid as the
+/// character itself.
+fn escape_non_ascii(json: &str) -> String {
+    if json.is_ascii() {
+        return json.to_string();
+    }
+    let mut out = String::with_capacity(json.len() + 16);
+    let mut buf = [0u16; 2];
+    for ch in json.chars() {
+        if ch.is_ascii() {
+            out.push(ch);
+            continue;
+        }
+        for unit in ch.encode_utf16(&mut buf) {
+            out.push_str(&format!("\\u{:04x}", unit));
+        }
+    }
+    out
+}
+
 fn open_index() -> Result<HeadlessIndex, i32> {
     match HeadlessIndex::open() {
         Ok(index) => Ok(index),
@@ -514,5 +550,86 @@ mod tests {
         assert_eq!(run(args(&["kensaku-cli", "--help"])), EXIT_OK);
         assert_eq!(run(args(&["kensaku-cli", "help"])), EXIT_OK);
         assert_eq!(run(args(&["kensaku-cli", "not-a-command"])), EXIT_USAGE);
+    }
+
+    #[test]
+    fn json_output_stays_ascii_and_round_trips_chinese_quotes_newlines_and_long_text() {
+        let tricky =
+            "第一行 *mz* \"双引号\" 反斜杠\\路径\t制表 结束\r\n第二行 😀 ✓ «»".to_string();
+        let long = format!("{}*mz*{}", "长".repeat(200), "尾".repeat(200));
+        let response: crate::search::SearchResponse = serde_json::from_value(serde_json::json!({
+            "results": [
+                {
+                    "path": "D:\\资料\\mz-中文引号换行.txt",
+                    "filename": "mz-中文引号换行.txt",
+                    "snippet": tricky,
+                    "snippet_truncated": true,
+                    "score": 0.91,
+                    "file_size": 1024,
+                    "modified": 1_700_000_000u64,
+                    "is_dir": false,
+                    "match_type": "Both"
+                },
+                {
+                    "path": "D:\\资料\\mz-超长单行.txt",
+                    "filename": "mz-超长单行.txt",
+                    "snippet": long,
+                    "snippet_truncated": false,
+                    "score": 0.5,
+                    "file_size": 70_000,
+                    "modified": 1_700_000_001u64,
+                    "is_dir": false,
+                    "match_type": "Content"
+                }
+            ],
+            "seq": 7,
+            "active_filters": [],
+            "hints": [],
+            "search_time_ms": 4,
+            "total": 2,
+            "mode": "ranked"
+        }))
+        .expect("fixture response deserializes");
+
+        let encoded = render_json(&response).expect("encode");
+        assert!(encoded.is_ascii(), "--json bytes must be readable in any code page");
+        assert!(encoded.contains("\\u4e2d\\u6587"), "CJK is written as \\uXXXX");
+        assert!(
+            encoded.contains("\\ud83d\\ude00"),
+            "astral chars become UTF-16 surrogate escapes"
+        );
+        assert!(
+            !encoded.contains("第一行") && !encoded.contains("😀"),
+            "no raw non-ASCII bytes leak into the payload"
+        );
+
+        let decoded: crate::search::SearchResponse =
+            serde_json::from_str(&encoded).expect("escaped payload parses back");
+        assert_eq!(decoded.results.len(), 2);
+        assert_eq!(decoded.results[0].snippet, response.results[0].snippet);
+        assert_eq!(decoded.results[0].path, response.results[0].path);
+        assert!(decoded.results[0].snippet_truncated);
+        assert_eq!(decoded.results[1].snippet, response.results[1].snippet);
+        assert!(!decoded.results[1].snippet_truncated);
+
+        // A record persisted before `snippet_truncated` existed still loads.
+        let legacy: crate::search::SearchResult = serde_json::from_str(
+            r#"{"path":"C:\\a.txt","filename":"a.txt","snippet":null,"score":1.0,
+                "file_size":1,"modified":1,"is_dir":false,"match_type":"FileName",
+                "best_range":null}"#,
+        )
+        .expect("legacy result deserializes");
+        assert!(!legacy.snippet_truncated);
+    }
+
+    #[test]
+    fn ascii_json_is_left_byte_identical() {
+        let value = serde_json::json!({
+            "path": "C:\\plain\\a.txt",
+            "snippet": "line1\n\"quoted\" \\ done",
+            "truncated": false
+        });
+        let plain = serde_json::to_string_pretty(&value).expect("encode");
+        assert_eq!(render_json(&value).expect("render"), plain);
     }
 }

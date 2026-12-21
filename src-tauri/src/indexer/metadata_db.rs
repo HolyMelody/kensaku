@@ -166,6 +166,36 @@ impl MetadataDb {
             );
         }
 
+        // Retry-counter semantics. `retry_count` is "failed attempts since the
+        // last success"; before this version nothing reset it when a file
+        // finally extracted, so healthy rows kept stale values forever.
+        // `clear_content_pending` now zeroes it on success. Sweep the stale
+        // values once: rows still pending, and rows given up on with a
+        // recorded skip reason, keep their counter; the rest start from zero.
+        const RETRY_COUNT_SEMANTICS: &str = "2";
+        let stored_semantics: Option<String> = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'retry_count_semantics'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        if stored_semantics.as_deref() != Some(RETRY_COUNT_SEMANTICS) {
+            if let Err(e) = conn.execute(
+                "UPDATE nodes SET retry_count = 0
+                 WHERE retry_count > 0 AND content_pending = 0 AND content_skip IS NULL",
+                [],
+            ) {
+                eprintln!("[Kensaku] Retry-count sweep warning: {}", e);
+            }
+            let _ = conn.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES ('retry_count_semantics', ?1)",
+                [RETRY_COUNT_SEMANTICS],
+            );
+        }
+
         // Must run after the `dev`/`ino` columns are guaranteed to exist.
         if let Err(e) = conn.execute(
             "CREATE INDEX IF NOT EXISTS nodes_dev_ino ON nodes(dev, ino)",
@@ -1548,11 +1578,19 @@ impl MetadataDb {
         .map_err(|e| format!("Failed to mark OCR targets pending: {}", e))
     }
 
-    /// Clears the pending flag for a single path.
+    /// Clears the pending flag for a single path and resets its retry counter.
+    ///
+    /// `retry_count` counts failed attempts since the last success: it is
+    /// bumped by [`record_retry`] on a timeout or a saturated slot and caps
+    /// re-reads at `max_attempts`. A file that fails twice and then succeeds
+    /// used to keep `retry_count = 2` forever, because nothing reset it on the
+    /// success path; one reference library still carried 30 such rows. Rows
+    /// that are given up on never pass through here (they keep `pending = 0`
+    /// with a `content_skip` reason), so their counter is preserved.
     pub fn clear_content_pending(&self, path: &Path) -> Result<(), String> {
         let conn = self.conn.lock();
         conn.execute(
-            "UPDATE nodes SET content_pending = 0 WHERE path = ?1",
+            "UPDATE nodes SET content_pending = 0, retry_count = 0 WHERE path = ?1",
             params![path.to_string_lossy().to_string()],
         )
         .map_err(|e| {
@@ -1800,6 +1838,132 @@ mod tests {
             .into_iter()
             .map(|entry| entry.path)
             .collect()
+    }
+
+    fn retry_count(db: &MetadataDb, path: &Path) -> i64 {
+        db.conn
+            .lock()
+            .query_row(
+                "SELECT retry_count FROM nodes WHERE path = ?1",
+                params![path.to_string_lossy().to_string()],
+                |row| row.get(0),
+            )
+            .expect("read retry_count")
+    }
+
+    #[test]
+    fn retry_count_resets_on_success_and_survives_a_give_up() {
+        let temp = TempDb::new("retry-count");
+        let db = temp.db();
+        let recovered = temp.dir.join("recovered.pdf");
+        let given_up = temp.dir.join("stuck.pdf");
+        let pending = temp.dir.join("busy.pdf");
+        for path in [&recovered, &given_up, &pending] {
+            db.upsert(&entry(path, false)).expect("insert row");
+        }
+
+        // Two failures, then a successful extraction: the counter goes back
+        // to zero instead of staying at 2 for the life of the row.
+        assert!(db.record_retry(&recovered, 3).expect("retry 1"));
+        assert!(db.record_retry(&recovered, 3).expect("retry 2"));
+        assert_eq!(retry_count(db, &recovered), 2);
+        db.clear_content_pending(&recovered)
+            .expect("success clears pending");
+        assert_eq!(retry_count(db, &recovered), 0);
+        assert!(!db
+            .load_all()
+            .unwrap()
+            .iter()
+            .find(|e| e.path == recovered)
+            .unwrap()
+            .content_pending);
+
+        // Three failures: given up, pending cleared, counter kept and the
+        // reason recorded.
+        assert!(db.record_retry(&given_up, 3).expect("retry 1"));
+        assert!(db.record_retry(&given_up, 3).expect("retry 2"));
+        assert!(!db.record_retry(&given_up, 3).expect("give up on 3rd"));
+        db.set_content_skip(&given_up, "timeout").expect("skip reason");
+        assert_eq!(retry_count(db, &given_up), 3);
+        assert!(!db
+            .load_all()
+            .unwrap()
+            .iter()
+            .find(|e| e.path == given_up)
+            .unwrap()
+            .content_pending);
+
+        // Still pending after one failure: the counter stays for the next try.
+        assert!(db.record_retry(&pending, 3).expect("retry 1"));
+        db.set_content_pending(&pending).expect("still pending");
+        assert_eq!(retry_count(db, &pending), 1);
+    }
+
+    #[test]
+    fn open_sweeps_stale_retry_counts_once_keeping_pending_and_skipped_rows() {
+        let temp = TempDb::new("retry-sweep");
+        let stale = temp.dir.join("stale.pdf");
+        let fresh = temp.dir.join("fresh.pdf");
+        let pending = temp.dir.join("pending.pdf");
+        let skipped = temp.dir.join("skipped.pdf");
+        {
+            let db = temp.db();
+            for path in [&stale, &fresh, &pending, &skipped] {
+                db.upsert(&entry(path, false)).expect("insert row");
+            }
+            // Shape a database written by the previous build: the counter is
+            // set on healthy rows and the semantics marker does not exist.
+            let conn = db.conn.lock();
+            conn.execute("UPDATE nodes SET retry_count = 3", [])
+                .expect("seed counters");
+            conn.execute(
+                "UPDATE nodes SET retry_count = 0 WHERE path = ?1",
+                params![fresh.to_string_lossy().to_string()],
+            )
+            .expect("keep fresh at zero");
+            conn.execute(
+                "UPDATE nodes SET content_pending = 1 WHERE path = ?1",
+                params![pending.to_string_lossy().to_string()],
+            )
+            .expect("mark pending");
+            conn.execute(
+                "UPDATE nodes SET content_skip = 'timeout' WHERE path = ?1",
+                params![skipped.to_string_lossy().to_string()],
+            )
+            .expect("mark skipped");
+            conn.execute("DELETE FROM meta WHERE key = 'retry_count_semantics'", [])
+                .expect("drop marker");
+        }
+
+        let reopened = MetadataDb::open_at(&temp.dir.join("metadata.db")).expect("reopen");
+        assert_eq!(retry_count(&reopened, &stale), 0, "stale count is swept");
+        assert_eq!(retry_count(&reopened, &fresh), 0);
+        assert_eq!(retry_count(&reopened, &pending), 3, "pending keeps count");
+        assert_eq!(retry_count(&reopened, &skipped), 3, "given-up keeps count");
+
+        // The sweep is one-time: a later open leaves new counters alone.
+        {
+            let conn = reopened.conn.lock();
+            conn.execute(
+                "UPDATE nodes SET retry_count = 2 WHERE path = ?1",
+                params![stale.to_string_lossy().to_string()],
+            )
+            .expect("new counter");
+        }
+        drop(reopened);
+        let again = MetadataDb::open_at(&temp.dir.join("metadata.db")).expect("reopen again");
+        assert_eq!(retry_count(&again, &stale), 2);
+
+        let marker: String = again
+            .conn
+            .lock()
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'retry_count_semantics'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("marker stored");
+        assert_eq!(marker, "2");
     }
 
     #[test]

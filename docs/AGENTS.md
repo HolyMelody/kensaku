@@ -179,8 +179,11 @@ kensaku-cli mcp
 ```
 
 Default output is `path<TAB>score<TAB>snippet`; `--json` prints the full
-response. Exit codes: `0` ok, `1` runtime failure, `2` usage, `3` no index
-(launch Kensaku once).
+response as pure-ASCII JSON (characters outside ASCII are written as `\uXXXX`,
+so the payload survives any Windows console code page). Each result carries
+`snippet_truncated`, true when the snippet is a clipped window of a longer text
+or delimited row. Exit codes: `0` ok, `1` runtime failure, `2` usage, `3` no
+index (launch Kensaku once).
 
 ---
 

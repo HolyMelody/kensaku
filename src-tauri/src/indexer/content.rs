@@ -1456,6 +1456,10 @@ pub struct SnippetHit {
     /// Match span inside [`SnippetHit::snippet`], `(start, end)` char offsets,
     /// half-open, 0-based. `None` when the match could not be re-located.
     pub span_in_snippet: Option<(usize, usize)>,
+    /// True when the snippet window was clipped, i.e. the source text (or a
+    /// CSV/TSV row) continues before or after the returned text. Surfaced as
+    /// `snippet_truncated` in the JSON responses, like the MCP search tool.
+    pub truncated: bool,
 }
 
 /// Case-insensitive first match of any query term in `text`.
@@ -1520,13 +1524,34 @@ pub fn locate_in_text(text: &str, offset: usize) -> SnippetLocation {
 }
 
 /// Match span inside `cleaned`, shifted by the snippet prefix char count.
+///
+/// `cleaned.to_lowercase()` can change the length of a character (`İ` -> `i` +
+/// combining dot), so a byte offset found in the lowered copy does not index
+/// `cleaned` directly. Lower one char at a time and remember which char of
+/// `cleaned` each lowered char came from: the span then always lands on char
+/// boundaries of `cleaned` (no slice panic) and stays exact for such text.
 fn span_in_cleaned(prefix: &str, cleaned: &str, term: &str) -> Option<(usize, usize)> {
-    let cleaned_lower = cleaned.to_lowercase();
     let term_lower = term.to_lowercase();
-    let byte_start = cleaned_lower.find(&term_lower)?;
-    let char_start = cleaned[..byte_start].chars().count();
-    let char_end = char_start + term.chars().count();
+    if term_lower.is_empty() {
+        return None;
+    }
+    let mut lowered = String::with_capacity(cleaned.len());
+    let mut owner: Vec<usize> = Vec::with_capacity(cleaned.len());
+    let mut cleaned_chars = 0usize;
+    for (ci, ch) in cleaned.chars().enumerate() {
+        cleaned_chars = ci + 1;
+        let before = lowered.len();
+        lowered.extend(ch.to_lowercase());
+        for _ in lowered[before..].chars() {
+            owner.push(ci);
+        }
+    }
+    let byte_start = lowered.find(&term_lower)?;
+    let lowered_char_start = lowered[..byte_start].chars().count();
+    let char_start = *owner.get(lowered_char_start)?;
     let off = prefix.chars().count();
+    let char_end = (char_start + term.chars().count()).min(cleaned_chars);
+    let char_end = char_end.max(char_start + 1).min(cleaned_chars);
     Some((off + char_start, off + char_end))
 }
 
@@ -1558,6 +1583,7 @@ fn hit_from_text(text: &str, query: &str) -> Option<SnippetHit> {
         snippet,
         location,
         span_in_snippet,
+        truncated: safe_start > 0 || safe_end < text.len(),
     })
 }
 
@@ -1574,7 +1600,8 @@ fn delimited_row_hit<'a>(
             continue;
         }
         let (pos, term) = first_match_offset(row, query)?;
-        let cleaned = if row.len() <= ROW_SNIPPET_BYTES {
+        let row_clipped = row.len() > ROW_SNIPPET_BYTES;
+        let cleaned = if !row_clipped {
             row.trim().to_string()
         } else {
             let clipped =
@@ -1592,6 +1619,7 @@ fn delimited_row_hit<'a>(
             snippet: cleaned,
             location,
             span_in_snippet,
+            truncated: row_clipped,
         });
     }
     None
@@ -3008,6 +3036,59 @@ mod tests {
         assert_eq!(matched, "needle");
 
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn snippet_hit_marks_clipped_windows_and_keeps_short_text_whole() {
+        let short = hit_from_text("beta needle line", "needle").expect("short hit");
+        assert!(!short.truncated);
+        assert_eq!(short.snippet, "beta needle line");
+
+        // CJK is 3 bytes per char: the byte window clips mid-character and
+        // must fall back to a boundary, flag the clip, and keep the span true.
+        let long = format!("{}needle{}", "前".repeat(120), "后".repeat(120));
+        let long_hit = hit_from_text(&long, "needle").expect("long hit");
+        assert!(long_hit.truncated);
+        assert!(long_hit.snippet.starts_with("..."));
+        assert!(long_hit.snippet.ends_with("..."));
+        let (start, end) = long_hit.span_in_snippet.expect("span inside clipped snippet");
+        let marked: String = long_hit.snippet.chars().skip(start).take(end - start).collect();
+        assert_eq!(marked, "needle");
+
+        // Text that continues on only one side is clipped too, but has no
+        // prefix/suffix on the other side.
+        let tail = format!("needle{}", "x".repeat(200));
+        let tail_hit = hit_from_text(&tail, "needle").expect("tail hit");
+        assert!(tail_hit.truncated);
+        assert!(!tail_hit.snippet.starts_with("..."));
+        assert!(tail_hit.snippet.ends_with("..."));
+
+        // A long CSV/TSV row clips at ROW_SNIPPET_BYTES and is flagged.
+        let long_row = format!("id,\"{}mz{}\",tail", "中".repeat(90), "文".repeat(60));
+        let row_hit = delimited_row_hit(std::iter::once(long_row.as_str()), "mz")
+            .expect("row hit");
+        assert!(row_hit.truncated);
+        assert!(row_hit.snippet.ends_with("..."));
+        let short_row = "id,\"mz\",tail";
+        let row_ok = delimited_row_hit(std::iter::once(short_row), "mz").expect("row hit");
+        assert!(!row_ok.truncated);
+    }
+
+    #[test]
+    fn span_in_cleaned_tolerates_lowercase_length_changes() {
+        // `İ` (U+0130) lowercases to `i` + combining dot (3 bytes for 2 chars),
+        // so a byte offset found in the lowered copy is not a boundary in the
+        // original. The helper must round it to a boundary instead of panicking.
+        let cleaned = "İstanbul needle";
+        let span = span_in_cleaned("...", cleaned, "needle").expect("span");
+        let all = format!("...{cleaned}");
+        let total = all.chars().count();
+        assert!(span.1 <= total);
+        let marked: String = all.chars().skip(span.0).take(span.1 - span.0).collect();
+        assert_eq!(marked, "needle");
+        // "İstanbul " is 9 chars, plus the 3-char prefix: the span is exact,
+        // not just boundary-safe.
+        assert_eq!(span, (3 + 9, 3 + 15));
     }
 
     #[test]
