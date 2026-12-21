@@ -224,43 +224,63 @@ fn allowed_snippet_paths(manager: &Arc<IndexerManager>, paths: Vec<String>) -> V
         .collect()
 }
 
+/// What one request line produced.
+enum Dispatched {
+    Reply(Value),
+    /// The client asked the daemon to exit; the caller performs the shutdown.
+    Shutdown,
+}
+
 fn handle_client(stream: LocalSocketStream, token: &str, manager: &Arc<IndexerManager>) {
     let buf = BufReader::new(&stream);
     let mut writer = &stream;
     for line in buf.lines() {
         let Ok(line) = line else { break };
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let req: Value = match serde_json::from_str(trimmed) {
-            Ok(v) => v,
-            Err(_) => {
-                let _ = writeln!(
-                    writer,
-                    "{}",
-                    json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"parse error"}})
-                );
-                continue;
+        match dispatch(&line, token, manager) {
+            None => {}
+            Some(Dispatched::Reply(resp)) => {
+                let _ = writeln!(writer, "{}", resp);
             }
-        };
-        // Handshake/auth: require params.token
-        let id = req.get("id").cloned().unwrap_or(Value::Null);
-        let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
-        let params = req.get("params").cloned().unwrap_or(Value::Null);
-
-        let provided = params.get("token").and_then(|t| t.as_str());
-        let protocol_version = params.get("protocol_version").and_then(|v| v.as_u64());
-        if let Err((code, message)) =
-            kensaku_lib::daemon::authenticate(token, provided, protocol_version)
-        {
-            let _ = writeln!(
-                writer,
-                "{}",
-                json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
-            );
-            continue;
+            Some(Dispatched::Shutdown) => {
+                cleanup_paths();
+                std::process::exit(0);
+            }
         }
+    }
+}
+
+/// Parses and answers one request line; `None` means "nothing to answer"
+/// (blank line). Kept separate from [`handle_client`] so the protocol —
+/// handshake, method routing, scope enforcement — is testable without a socket.
+fn dispatch(line: &str, token: &str, manager: &Arc<IndexerManager>) -> Option<Dispatched> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let req: Value = match serde_json::from_str(trimmed) {
+        Ok(v) => v,
+        Err(_) => {
+            return Some(Dispatched::Reply(json!({
+                "jsonrpc":"2.0","id":null,
+                "error":{"code":-32700,"message":"parse error"}
+            })));
+        }
+    };
+    // Handshake/auth: require params.token
+    let id = req.get("id").cloned().unwrap_or(Value::Null);
+    let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
+    let params = req.get("params").cloned().unwrap_or(Value::Null);
+
+    let provided = params.get("token").and_then(|t| t.as_str());
+    let protocol_version = params.get("protocol_version").and_then(|v| v.as_u64());
+    if let Err((code, message)) =
+        kensaku_lib::daemon::authenticate(token, provided, protocol_version)
+    {
+        return Some(Dispatched::Reply(json!({
+            "jsonrpc":"2.0","id":id,
+            "error":{"code":code,"message":message}
+        })));
+    }
 
         let result = match method {
             "ping" => Ok(json!({"ok": true, "protocol_version": 1})),
@@ -348,12 +368,10 @@ fn handle_client(stream: LocalSocketStream, token: &str, manager: &Arc<IndexerMa
                 ) {
                     Ok(config) => config,
                     Err(e) => {
-                        let _ = writeln!(
-                            writer,
-                            "{}",
-                            serde_json::json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":e.to_string()}})
-                        );
-                        continue;
+                        return Some(Dispatched::Reply(serde_json::json!({
+                            "jsonrpc":"2.0","id":id,
+                            "error":{"code":-32000,"message":e.to_string()}
+                        })));
                     }
                 };
                 match manager.apply_config(config) {
@@ -480,17 +498,202 @@ fn handle_client(stream: LocalSocketStream, token: &str, manager: &Arc<IndexerMa
                 }
             }
             "index_state" => manager.state_json(),
-            "shutdown" => {
-                cleanup_paths();
-                std::process::exit(0);
-            }
+            "shutdown" => return Some(Dispatched::Shutdown),
             _ => Err(format!("unknown method {}", method)),
         };
 
-        let resp = match result {
+        Some(Dispatched::Reply(match result {
             Ok(r) => json!({"jsonrpc":"2.0","id":id,"result":r}),
             Err(e) => json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":e}}),
+        }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TOKEN: &str = "test-token";
+
+    /// Points the process-wide config dir at a temp directory exactly once.
+    /// `IndexerManager::new_readonly` resolves `index_dir()` through
+    /// `KENSAKU_DATA_DIR`, and must never read the real user index.
+    fn temp_data_dir() -> PathBuf {
+        use std::sync::OnceLock;
+        static DIR: OnceLock<PathBuf> = OnceLock::new();
+        DIR.get_or_init(|| {
+            let dir = std::env::temp_dir()
+                .join(format!("kensaku-daemon-test-{}", std::process::id()));
+            fs::create_dir_all(&dir).unwrap();
+            // SAFETY: reached through OnceLock before any manager is built, so
+            // no thread observes a half-initialised environment.
+            unsafe { std::env::set_var("KENSAKU_DATA_DIR", &dir) };
+            dir
+        })
+        .clone()
+    }
+
+    fn manager(tag: &str, roots: Vec<String>) -> Arc<IndexerManager> {
+        temp_data_dir();
+        let dir = std::env::temp_dir()
+            .join(format!("kensaku-daemon-root-{}-{}", tag, std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("inside.txt"), "needle\n").unwrap();
+        let config = KensakuConfig {
+            watched_dirs: vec![dir],
+            agent_scoped_roots: roots,
+            ..KensakuConfig::default()
         };
-        let _ = writeln!(writer, "{}", resp);
+        Arc::new(IndexerManager::new_readonly(config))
+    }
+
+    fn call(line: &str, manager: &Arc<IndexerManager>) -> Value {
+        match dispatch(line, TOKEN, manager) {
+            Some(Dispatched::Reply(value)) => value,
+            Some(Dispatched::Shutdown) => panic!("unexpected shutdown for {line}"),
+            None => panic!("no reply for {line}"),
+        }
+    }
+
+    fn request(id: u64, method: &str, mut params: Value) -> String {
+        if let Some(object) = params.as_object_mut() {
+            object.insert("token".into(), json!(TOKEN));
+            object.insert(
+                "protocol_version".into(),
+                json!(kensaku_lib::daemon::PROTOCOL_VERSION),
+            );
+        }
+        json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}).to_string()
+    }
+
+    #[test]
+    fn blank_lines_produce_no_reply() {
+        let manager = manager("blank", Vec::new());
+        assert!(dispatch("   ", TOKEN, &manager).is_none());
+        assert!(dispatch("", TOKEN, &manager).is_none());
+    }
+
+    #[test]
+    fn malformed_json_is_a_parse_error() {
+        let manager = manager("parse", Vec::new());
+        let reply = call("{not json", &manager);
+        assert_eq!(reply["error"]["code"], -32700);
+        assert_eq!(reply["id"], Value::Null);
+    }
+
+    #[test]
+    fn missing_or_wrong_token_is_rejected() {
+        let manager = manager("token", Vec::new());
+        let no_token = json!({"jsonrpc":"2.0","id":1,"method":"ping","params":{}}).to_string();
+        assert_eq!(call(&no_token, &manager)["error"]["code"], -32001);
+
+        let wrong = json!({
+            "jsonrpc":"2.0","id":2,"method":"ping",
+            "params":{"token":"nope","protocol_version":kensaku_lib::daemon::PROTOCOL_VERSION}
+        })
+        .to_string();
+        assert_eq!(call(&wrong, &manager)["error"]["code"], -32001);
+    }
+
+    #[test]
+    fn version_mismatch_is_reported_separately_from_a_bad_token() {
+        let manager = manager("version", Vec::new());
+        let line = json!({
+            "jsonrpc":"2.0","id":3,"method":"ping",
+            "params":{"token":TOKEN,"protocol_version":999}
+        })
+        .to_string();
+        assert_eq!(call(&line, &manager)["error"]["code"], -32002);
+    }
+
+    #[test]
+    fn ping_replies_with_the_protocol_version() {
+        let manager = manager("ping", Vec::new());
+        let reply = call(&request(4, "ping", json!({})), &manager);
+        assert_eq!(reply["result"]["ok"], true);
+        assert_eq!(
+            reply["result"]["protocol_version"],
+            kensaku_lib::daemon::PROTOCOL_VERSION
+        );
+    }
+
+    #[test]
+    fn unknown_methods_are_reported() {
+        let manager = manager("unknown", Vec::new());
+        let reply = call(&request(5, "no_such_method", json!({})), &manager);
+        let message = reply["error"]["message"].as_str().unwrap();
+        assert!(message.contains("unknown method"), "got: {message}");
+    }
+
+    #[test]
+    fn search_rejects_an_include_outside_the_agent_scope() {
+        let root = std::env::temp_dir()
+            .join(format!("kensaku-daemon-scope-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let manager = manager("scope", vec![root.to_string_lossy().into_owned()]);
+        let reply = call(
+            &request(6, "search", json!({"query": "needle in:\"C:\\\\Windows\""})),
+            &manager,
+        );
+        let message = reply["error"]["message"].as_str().unwrap_or("");
+        assert!(
+            message.contains("outside the configured agent scope"),
+            "got: {message}"
+        );
+    }
+
+    #[test]
+    fn read_snippet_refuses_paths_outside_the_scope() {
+        let root = std::env::temp_dir()
+            .join(format!("kensaku-daemon-read-scope-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let manager = manager("read-scope", vec![root.to_string_lossy().into_owned()]);
+        let reply = call(
+            &request(7, "read_snippet", json!({"path": "C:\\\\Windows\\\\win.ini"})),
+            &manager,
+        );
+        let message = reply["error"]["message"].as_str().unwrap_or("");
+        assert!(
+            message.contains("outside the configured agent scope"),
+            "got: {message}"
+        );
+    }
+
+    #[test]
+    fn read_snippet_refuses_files_that_are_not_indexed() {
+        let root = std::env::temp_dir()
+            .join(format!("kensaku-daemon-read-index-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let inside = root.join("outside-index.txt");
+        fs::write(&inside, "secret\n").unwrap();
+        let manager = manager(
+            "read-index",
+            vec![root.to_string_lossy().into_owned()],
+        );
+        let path = inside.to_string_lossy().into_owned();
+        let reply = call(&request(8, "read_snippet", json!({"path": path})), &manager);
+        let message = reply["error"]["message"].as_str().unwrap_or("");
+        assert!(
+            message.contains("not part of the index"),
+            "got: {message}"
+        );
+    }
+
+    #[test]
+    fn contains_path_reports_unindexed_files_as_false() {
+        let manager = manager("contains", Vec::new());
+        let reply = call(
+            &request(9, "contains_path", json!({"path": "C:\\\\nothing\\\\here.txt"})),
+            &manager,
+        );
+        assert_eq!(reply["result"]["indexed"], false);
+    }
+
+    #[test]
+    fn shutdown_is_surfaced_instead_of_exiting_the_test_process() {
+        let manager = manager("shutdown", Vec::new());
+        match dispatch(&request(10, "shutdown", json!({})), TOKEN, &manager) {
+            Some(Dispatched::Shutdown) => {}
+            _ => panic!("shutdown must be surfaced to the caller"),
+        }
     }
 }
