@@ -10,12 +10,16 @@
 
 param(
     [string]$Version = '1.0.20',
-    [string]$BinDir = 'E:\My_New\Sampan-Pro\kensaku-build\target-msvc\release',
-    [string]$DistRoot = 'E:\My_New\Sampan-Pro\kensaku-build\release-dist'
+    [string]$BinDir = '',
+    [string]$DistRoot = ''
 )
 $ErrorActionPreference = 'Stop'
 
 $repo = Split-Path -Parent $PSScriptRoot
+# 默认按“仓库的上一级”定位构建目录，换机器不用改脚本
+$ws = Split-Path -Parent $repo
+if (-not $BinDir) { $BinDir = Join-Path $ws 'kensaku-build\target-msvc\release' }
+if (-not $DistRoot) { $DistRoot = Join-Path $ws 'kensaku-build\release-dist' }
 $dist = Join-Path $DistRoot 'kensaku'
 if (Test-Path $dist) { Remove-Item $dist -Recurse -Force }
 New-Item -ItemType Directory -Force $dist | Out-Null
