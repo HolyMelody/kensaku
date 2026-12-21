@@ -440,6 +440,21 @@ fn extraction_timeout_for(file_size: u64, is_ocr_candidate: bool) -> Duration {
     Duration::from_secs(secs)
 }
 
+/// Environment override for the per-document extraction timeout, in
+/// milliseconds. Test-only: it exists so the `content_skip = timeout` path can
+/// be exercised from a normal crawl without waiting out the 15-120 s default.
+/// A missing, non-numeric or zero value leaves the computed timeout in place.
+pub const EXTRACT_TIMEOUT_ENV: &str = "KENSAKU_EXTRACT_TIMEOUT_MS";
+
+fn parse_timeout_override(raw: Option<&str>) -> Option<Duration> {
+    let millis = raw?.trim().parse::<u64>().ok()?;
+    (millis > 0).then(|| Duration::from_millis(millis))
+}
+
+fn extraction_timeout_override() -> Option<Duration> {
+    parse_timeout_override(std::env::var(EXTRACT_TIMEOUT_ENV).ok().as_deref())
+}
+
 /// How long a caller waits for a free extraction slot before giving up on the
 /// file for this crawl. This is backpressure, not a work timeout: without it a
 /// stalled document could permanently consume every slot.
@@ -738,7 +753,8 @@ fn extract_document_tracked(
     let capped_bytes = (max_bytes as usize).min(content_max_text_bytes());
     let format = sniff_format(path);
     let is_ocr = format == DocumentFormat::Image || format == DocumentFormat::Pdf;
-    let timeout = extraction_timeout_for(file_size, is_ocr);
+    let timeout =
+        extraction_timeout_override().unwrap_or_else(|| extraction_timeout_for(file_size, is_ocr));
 
     // Run the extraction on the dedicated pool and time it out. On timeout the
     // file stays pending (or skipped) and is retried on a later crawl; nothing
@@ -1359,6 +1375,26 @@ mod tests {
             result.is_none(),
             "an image must not produce content while OCR is disabled: {result:?}"
         );
+    }
+
+    #[test]
+    fn timeout_override_accepts_only_positive_milliseconds() {
+        use super::{EXTRACT_TIMEOUT_ENV, parse_timeout_override};
+        assert_eq!(EXTRACT_TIMEOUT_ENV, "KENSAKU_EXTRACT_TIMEOUT_MS");
+        assert_eq!(
+            parse_timeout_override(Some("150")),
+            Some(Duration::from_millis(150))
+        );
+        assert_eq!(
+            parse_timeout_override(Some(" 25 ")),
+            Some(Duration::from_millis(25))
+        );
+        // Unset, zero and garbage all fall back to the computed timeout.
+        assert_eq!(parse_timeout_override(None), None);
+        assert_eq!(parse_timeout_override(Some("0")), None);
+        assert_eq!(parse_timeout_override(Some("-5")), None);
+        assert_eq!(parse_timeout_override(Some("abc")), None);
+        assert_eq!(parse_timeout_override(Some("")), None);
     }
 }
 

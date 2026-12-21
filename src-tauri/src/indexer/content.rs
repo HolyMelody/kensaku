@@ -3,7 +3,7 @@ use crate::query::parser::NEAR_MAX_DISTANCE;
 use parking_lot::{Mutex, RwLock};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -745,6 +745,18 @@ impl ContentIndex {
         &self,
         min_age: std::time::Duration,
     ) -> (usize, usize) {
+        self.sweep_orphan_segments_as_of(min_age, SystemTime::now())
+    }
+
+    /// [`Self::sweep_orphan_segments_older_than`] with the clock passed in:
+    /// one `now` for the whole directory listing, so files written during the
+    /// sweep and clock drift between entries cannot skew the age check, and
+    /// tests can pin both `now` and the file mtimes.
+    fn sweep_orphan_segments_as_of(
+        &self,
+        min_age: std::time::Duration,
+        now: SystemTime,
+    ) -> (usize, usize) {
         let Ok(live) = self.index.searchable_segment_ids() else {
             return (0, 0);
         };
@@ -775,7 +787,7 @@ impl ContentIndex {
                     .metadata()
                     .ok()
                     .and_then(|m| m.modified().ok())
-                    .and_then(|mtime| mtime.elapsed().ok())
+                    .and_then(|mtime| now.duration_since(mtime).ok())
                     .is_some_and(|age| age >= min_age);
                 if !old_enough {
                     continue;
@@ -1555,10 +1567,12 @@ fn span_in_cleaned(prefix: &str, cleaned: &str, term: &str) -> Option<(usize, us
     Some((off + char_start, off + char_end))
 }
 
-/// Build a [`SnippetHit`] from extracted text and a query.
-fn hit_from_text(text: &str, query: &str) -> Option<SnippetHit> {
-    let (pos, term) = first_match_offset(text, query)?;
-
+/// Build a [`SnippetHit`] when the match position inside `text` is known.
+///
+/// `clipped` is `(before, after)`: the source continues outside `text`, so
+/// the snippet counts as truncated even when its window touches the edge of
+/// `text`.
+fn hit_from_text_at(text: &str, pos: usize, term: &str, clipped: (bool, bool)) -> SnippetHit {
     let start = pos.saturating_sub(40);
     let end = std::cmp::min(text.len(), pos + 80);
     let mut safe_start = start;
@@ -1576,15 +1590,242 @@ fn hit_from_text(text: &str, query: &str) -> Option<SnippetHit> {
     let suffix = if safe_end < text.len() { "..." } else { "" };
     let snippet = format!("{prefix}{cleaned}{suffix}");
 
-    let span_in_snippet = span_in_cleaned(prefix, &cleaned, &term);
+    let span_in_snippet = span_in_cleaned(prefix, &cleaned, term);
     let location = locate_in_text(text, pos);
 
-    Some(SnippetHit {
+    SnippetHit {
         snippet,
         location,
         span_in_snippet,
-        truncated: safe_start > 0 || safe_end < text.len(),
-    })
+        truncated: clipped.0 || clipped.1 || safe_start > 0 || safe_end < text.len(),
+    }
+}
+
+/// Build a [`SnippetHit`] from extracted text and a query.
+fn hit_from_text(text: &str, query: &str) -> Option<SnippetHit> {
+    let (pos, term) = first_match_offset(text, query)?;
+    Some(hit_from_text_at(text, pos, &term, (false, false)))
+}
+
+/// Context bytes read on each side of the match when a snippet is built from
+/// a window around a known byte offset.
+const SNIPPET_WINDOW_MARGIN: u64 = 2048;
+
+/// Streaming scan span past [`SNIPPET_READ_LIMIT`]: a plain text file whose
+/// first match lies beyond `SNIPPET_READ_LIMIT + SNIPPET_SCAN_LIMIT` gets no
+/// snippet instead of being read end to end on the query path.
+const SNIPPET_SCAN_LIMIT: u64 = 16 * 1024 * 1024;
+
+/// Chunk size of the streaming scan.
+const SNIPPET_SCAN_CHUNK: usize = 32 * 1024;
+
+/// Bytes re-read ahead of the head window so a character straddling the
+/// 64 KiB edge is decoded whole by the streaming scan.
+const SNIPPET_SCAN_BACKOFF: u64 = 64;
+
+/// Overlap between adjacent scan chunks: at least the longest query term, so
+/// a term starting near the end of one chunk is still whole in the next.
+fn query_overlap_bytes(query: &str) -> usize {
+    query
+        .to_lowercase()
+        .split_whitespace()
+        .map(str::len)
+        .max()
+        .unwrap_or(0)
+        .clamp(64, 16 * 1024)
+}
+
+/// One lossily decoded chunk of a file, with the raw byte range of every
+/// valid UTF-8 run so a position found in `text` maps back to the file.
+struct DecodedChunk {
+    text: String,
+    /// `(decoded byte start, raw byte start, len)` per valid run. Raw offsets
+    /// inside a run advance in lockstep with decoded offsets.
+    runs: Vec<(usize, usize, usize)>,
+    /// Raw bytes consumed; never ends in the middle of a character.
+    consumed: usize,
+}
+
+/// Decode `data` as UTF-8, replacing invalid bytes with U+FFFD and leaving an
+/// incomplete trailing sequence unconsumed.
+fn decode_chunk_lossy(data: &[u8]) -> DecodedChunk {
+    let mut text = String::with_capacity(data.len());
+    let mut runs: Vec<(usize, usize, usize)> = Vec::new();
+    let mut raw = 0usize;
+    while raw < data.len() {
+        match std::str::from_utf8(&data[raw..]) {
+            Ok(valid) => {
+                runs.push((text.len(), raw, valid.len()));
+                text.push_str(valid);
+                raw = data.len();
+            }
+            Err(err) => {
+                let good = err.valid_up_to();
+                if good > 0 {
+                    if let Ok(valid) = std::str::from_utf8(&data[raw..raw + good]) {
+                        runs.push((text.len(), raw, good));
+                        text.push_str(valid);
+                    }
+                }
+                raw += good;
+                match err.error_len() {
+                    Some(bad) => {
+                        text.push('\u{FFFD}');
+                        raw += bad;
+                    }
+                    // Incomplete sequence at the chunk end: stop here so the
+                    // next chunk re-reads it together with the following bytes.
+                    None => break,
+                }
+            }
+        }
+    }
+    let consumed = raw;
+    DecodedChunk {
+        text,
+        runs,
+        consumed,
+    }
+}
+
+impl DecodedChunk {
+    /// Raw byte offset (inside this chunk) for `decoded`, a byte offset that
+    /// falls inside one of the valid UTF-8 runs.
+    fn raw_offset(&self, decoded: usize) -> Option<usize> {
+        for &(d, r, len) in &self.runs {
+            if decoded >= d && decoded < d + len {
+                return Some(r + (decoded - d));
+            }
+            if decoded < d {
+                break;
+            }
+        }
+        None
+    }
+}
+
+/// First query match at or after raw byte `from`, scanned in chunks so the
+/// file is never loaded whole. Returns the match's absolute raw byte offset
+/// and the matched term.
+fn find_match_after(
+    file: &mut fs::File,
+    scan_end: u64,
+    from: u64,
+    query: &str,
+) -> Option<(u64, String)> {
+    if from >= scan_end {
+        return None;
+    }
+    let overlap = query_overlap_bytes(query) as u64;
+    let mut buf = vec![0u8; SNIPPET_SCAN_CHUNK + overlap as usize];
+    let mut start = from;
+    while start < scan_end {
+        file.seek(SeekFrom::Start(start)).ok()?;
+        let want = (scan_end - start).min(buf.len() as u64) as usize;
+        let mut got = 0usize;
+        while got < want {
+            match file.read(&mut buf[got..want]) {
+                Ok(0) => break,
+                Ok(n) => got += n,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => return None,
+            }
+        }
+        if got == 0 {
+            return None;
+        }
+        let chunk = decode_chunk_lossy(&buf[..got]);
+        if let Some((pos, term)) = first_match_offset(&chunk.text, query) {
+            return chunk.raw_offset(pos).map(|raw| (start + raw as u64, term));
+        }
+        let consumed = chunk.consumed as u64;
+        if consumed == 0 || start + consumed >= scan_end {
+            return None;
+        }
+        // Step back into the overlap so a term crossing the chunk edge is
+        // whole in the next chunk. `consumed` is a chunk minus at most three
+        // trailing bytes, and `overlap` is at least 64, so this always moves
+        // forward.
+        let next = start + consumed.saturating_sub(overlap);
+        start = if next > start { next } else { start + 1 };
+    }
+    None
+}
+
+/// 1-based line and character column of raw byte `offset` in the file.
+/// Scanned in blocks, so the prefix is never loaded whole.
+fn file_line_column(file: &mut fs::File, offset: u64) -> Option<(usize, usize)> {
+    file.seek(SeekFrom::Start(0)).ok()?;
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut line = 1usize;
+    let mut column = 1usize;
+    let mut remaining = offset;
+    while remaining > 0 {
+        let want = buf.len().min(remaining as usize);
+        let n = file.read(&mut buf[..want]).ok()?;
+        if n == 0 {
+            break;
+        }
+        for &byte in &buf[..n] {
+            if byte == b'\n' {
+                line += 1;
+                column = 1;
+            } else if byte & 0xC0 != 0x80 {
+                // UTF-8 continuation bytes do not start a character.
+                column += 1;
+            }
+        }
+        remaining -= n as u64;
+    }
+    Some((line, column))
+}
+
+/// Read exactly `buf.len()` bytes at `offset` (short read only at EOF).
+fn read_at(file: &mut fs::File, offset: u64, buf: &mut [u8]) -> Option<usize> {
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut got = 0usize;
+    while got < buf.len() {
+        match file.read(&mut buf[got..]) {
+            Ok(0) => break,
+            Ok(n) => got += n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return None,
+        }
+    }
+    Some(got)
+}
+
+/// Snippet for a plain text file whose match sits at raw byte `pos`: only the
+/// bytes around the match (plus [`SNIPPET_WINDOW_MARGIN`] on each side) are
+/// read, decoded on UTF-8 boundaries. The location's line and column are
+/// counted over the whole file, independent of the window.
+fn snippet_hit_at_offset(
+    file: &mut fs::File,
+    len: u64,
+    pos: u64,
+    term_len: usize,
+    query: &str,
+) -> Option<SnippetHit> {
+    let win_start = pos.saturating_sub(SNIPPET_WINDOW_MARGIN);
+    let win_end = pos
+        .saturating_add(term_len as u64)
+        .saturating_add(SNIPPET_WINDOW_MARGIN)
+        .min(len);
+    let mut raw = vec![0u8; (win_end - win_start) as usize];
+    let got = read_at(file, win_start, &mut raw)?;
+    raw.truncate(got);
+    let chunk = decode_chunk_lossy(&raw);
+    let (pos_in_window, term) = first_match_offset(&chunk.text, query)?;
+    let raw_in_window = chunk.raw_offset(pos_in_window)? as u64;
+
+    let clipped = (win_start > 0, win_end < len || chunk.consumed < raw.len());
+    let mut hit = hit_from_text_at(&chunk.text, pos_in_window, &term, clipped);
+    let (line, column) = file_line_column(file, win_start + raw_in_window)?;
+    hit.location.line = line;
+    hit.location.column = column;
+    hit.location.page = None;
+    hit.location.marker = None;
+    Some(hit)
 }
 
 /// Row-level hit for delimited (CSV/TSV) files.
@@ -1740,13 +1981,28 @@ pub fn snippet_hit(path: &Path, query: &str) -> Option<SnippetHit> {
     }
 
     if is_plain_text_extension(path.extension().and_then(|ext| ext.to_str())) {
-        let file = fs::File::open(path).ok()?;
+        let mut file = fs::File::open(path).ok()?;
+        let len = file.metadata().ok()?.len();
         let mut buffer = Vec::with_capacity(SNIPPET_READ_LIMIT as usize);
-        file.take(SNIPPET_READ_LIMIT)
+        (&mut file)
+            .take(SNIPPET_READ_LIMIT)
             .read_to_end(&mut buffer)
             .ok()?;
-        let text = String::from_utf8_lossy(&buffer);
-        return hit_from_text(&text, query);
+        let head = String::from_utf8_lossy(&buffer);
+        if let Some(hit) = hit_from_text(&head, query) {
+            return Some(hit);
+        }
+        if len <= SNIPPET_READ_LIMIT {
+            return None;
+        }
+        // The first match lies past the head window (a single line longer
+        // than 64 KiB, or the term only appears later in the file): stream
+        // the file to find its byte offset, then read only the bytes around
+        // the match. Files beyond the scan span are left without a snippet.
+        let from = SNIPPET_READ_LIMIT.saturating_sub(SNIPPET_SCAN_BACKOFF);
+        let scan_end = len.min(from.saturating_add(SNIPPET_SCAN_LIMIT));
+        let (pos, term) = find_match_after(&mut file, scan_end, from, query)?;
+        return snippet_hit_at_offset(&mut file, len, pos, term.len(), query);
     }
 
     let document = crate::indexer::extract::cached_document(path)?;
@@ -3074,6 +3330,116 @@ mod tests {
         assert!(!row_ok.truncated);
     }
 
+    /// Write `bytes` to a uniquely named `.txt` file under the temp dir.
+    fn write_temp_txt(tag: &str, bytes: &[u8]) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "kensaku-{tag}-{}-{nanos}.txt",
+            std::process::id()
+        ));
+        fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    fn marked(hit: &SnippetHit) -> String {
+        let (start, end) = hit.span_in_snippet.expect("span inside snippet");
+        hit.snippet.chars().skip(start).take(end - start).collect()
+    }
+
+    #[test]
+    fn snippet_hit_finds_match_past_the_64kib_head_on_a_single_line() {
+        // One line: 70 KiB of padding, the term, then more padding. The match
+        // starts past SNIPPET_READ_LIMIT (64 KiB), so only the streaming
+        // fallback can find it; the snippet must come from around the offset.
+        let prefix = 70 * 1024;
+        let text = format!("{}needle{}", "a".repeat(prefix), "b".repeat(200));
+        let path = write_temp_txt("past-64k", text.as_bytes());
+
+        let hit = snippet_hit(&path, "needle").expect("hit past the 64 KiB head");
+        assert!(hit.truncated, "window is inside a longer file");
+        assert!(hit.snippet.starts_with("..."));
+        assert!(hit.snippet.ends_with("..."));
+        assert!(hit.snippet.contains("needle"), "snippet: {}", hit.snippet);
+        assert_eq!(
+            hit.snippet,
+            format!("...{}needle{}...", "a".repeat(40), "b".repeat(74))
+        );
+        assert_eq!(marked(&hit), "needle");
+        assert_eq!(hit.location.line, 1);
+        assert_eq!(hit.location.column, prefix + 1);
+        assert_eq!(hit.location.page, None);
+        assert_eq!(hit.location.marker, None);
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn snippet_hit_streams_across_multibyte_utf8_boundaries_past_64kib() {
+        // 22,000 CJK chars (3 bytes each) put the 64 KiB edge inside a
+        // character, and the match starts at an offset whose -2048 margin also
+        // lands mid-character. Both must be rounded to char boundaries.
+        let prefix = "中".repeat(22_000);
+        let text = format!("{prefix}needle{}", "尾".repeat(50));
+        assert!(text.len() > 64 * 1024);
+        let path = write_temp_txt("utf8-boundary", text.as_bytes());
+
+        let hit = snippet_hit(&path, "needle").expect("hit after a split character");
+        assert!(hit.truncated);
+        assert!(hit.snippet.contains("needle"), "snippet: {}", hit.snippet);
+        assert!(!hit.snippet.contains('\u{FFFD}'), "no replacement chars");
+        assert_eq!(marked(&hit), "needle");
+        assert_eq!(hit.location.line, 1);
+        assert_eq!(hit.location.column, 22_000 + 1);
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn snippet_hit_handles_crlf_and_a_term_straddling_the_64kib_edge() {
+        // "nee" ends the head window and "dle" starts the next chunk.
+        let edge = SNIPPET_READ_LIMIT as usize;
+        let mut bytes = Vec::new();
+        bytes.extend(std::iter::repeat_n(b'a', edge - 3));
+        bytes.extend_from_slice(b"needle");
+        bytes.extend(std::iter::repeat_n(b'b', 100));
+        let path = write_temp_txt("straddle-edge", &bytes);
+
+        let hit = snippet_hit(&path, "needle").expect("straddling term is found");
+        assert!(hit.snippet.contains("needle"), "snippet: {}", hit.snippet);
+        assert_eq!(marked(&hit), "needle");
+        assert_eq!(hit.location.line, 1);
+        assert_eq!(hit.location.column, edge - 3 + 1);
+        let _ = fs::remove_file(&path);
+
+        // CRLF text: the match sits on line 2, well past 64 KiB; the snippet
+        // must flatten the line breaks and report file-level line/column.
+        let text = format!(
+            "{}\r\nline2 needle more\r\n{}",
+            "x".repeat(70 * 1024),
+            "y".repeat(70 * 1024)
+        );
+        let path = write_temp_txt("crlf-past-64k", text.as_bytes());
+        let hit = snippet_hit(&path, "needle").expect("hit on a later CRLF line");
+        assert!(hit.truncated);
+        assert!(!hit.snippet.contains('\n') && !hit.snippet.contains('\r'));
+        assert!(hit.snippet.contains("line2 needle more"), "snippet: {}", hit.snippet);
+        assert_eq!(marked(&hit), "needle");
+        assert_eq!(hit.location.line, 2);
+        assert_eq!(hit.location.column, 7);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn snippet_hit_returns_none_when_the_term_is_absent_past_the_head() {
+        let text = format!("{}", "z".repeat(200 * 1024));
+        let path = write_temp_txt("absent-past-64k", text.as_bytes());
+        assert!(snippet_hit(&path, "needle").is_none());
+        let _ = fs::remove_file(&path);
+    }
+
     #[test]
     fn span_in_cleaned_tolerates_lowercase_length_changes() {
         // `İ` (U+0130) lowercases to `i` + combining dot (3 bytes for 2 chars),
@@ -3166,27 +3532,62 @@ mod tests {
             .unwrap();
         index.commit().unwrap();
 
-        // A fresh orphan must wait out the grace period so an in-session sweep
+        // The clock is pinned: every orphan gets an explicit mtime and the
+        // sweep is handed the matching `now`, so the grace check never reads
+        // wall-clock time or depends on scheduling.
+        let t0 = UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let secs = |n: u64| std::time::Duration::from_secs(n);
+        let write_orphan = |id: &str, mtime: SystemTime| {
+            let path = dir.join(format!("{id}.store"));
+            fs::write(&path, b"orphan segment").unwrap();
+            let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+            file.set_modified(mtime).unwrap();
+            path
+        };
+        let young = write_orphan("11111111111111111111111111111111", t0);
+        let almost = write_orphan("33333333333333333333333333333333", t0);
+
+        // A fresh orphan waits out the grace period so an in-session sweep
         // cannot race a merge that is still writing its output.
-        let young = dir.join("11111111111111111111111111111111.store");
-        fs::write(&young, b"young orphan").unwrap();
-        let (deleted, _failed) = index.sweep_orphan_segments_older_than(ORPHAN_SWEEP_MIN_AGE);
+        let (deleted, _failed) = index.sweep_orphan_segments_as_of(ORPHAN_SWEEP_MIN_AGE, t0 + secs(1));
         assert_eq!(deleted, 0, "a freshly written orphan must survive the grace period");
         assert!(young.exists());
+        // One second short of the grace period is still young.
+        let (deleted, _failed) = index.sweep_orphan_segments_as_of(
+            ORPHAN_SWEEP_MIN_AGE,
+            t0 + ORPHAN_SWEEP_MIN_AGE - secs(1),
+        );
+        assert_eq!(deleted, 0, "an orphan one second short of the grace period survives");
+        assert!(young.exists() && almost.exists());
+        // A future mtime (clock skew) is never old enough.
+        let (deleted, _failed) = index.sweep_orphan_segments_as_of(ORPHAN_SWEEP_MIN_AGE, t0 - secs(60));
+        assert_eq!(deleted, 0, "an orphan stamped after now survives");
 
-        let file = fs::OpenOptions::new().write(true).open(&young).unwrap();
-        file.set_modified(
-            SystemTime::now() - ORPHAN_SWEEP_MIN_AGE - std::time::Duration::from_secs(60),
-        )
-        .unwrap();
-        drop(file);
-        let (deleted, _failed) = index.sweep_orphan_segments_older_than(ORPHAN_SWEEP_MIN_AGE);
-        assert_eq!(deleted, 1, "an orphan past the grace period must be swept");
-        assert!(!young.exists());
+        // At the grace boundary both are old enough and swept.
+        let (deleted, _failed) =
+            index.sweep_orphan_segments_as_of(ORPHAN_SWEEP_MIN_AGE, t0 + ORPHAN_SWEEP_MIN_AGE);
+        assert_eq!(deleted, 2, "orphans at or past the grace period must be swept");
+        assert!(!young.exists() && !almost.exists());
 
         // A segment file the writer registered (`.managed.json`) but that is
         // not in meta.json yet — this is what an in-flight merge's output
         // looks like from the outside — must be left to Tantivy's own GC.
+        //
+        // Drain the GC queued by `commit` first: it runs asynchronously and
+        // collects managed files that are not part of any tracked segment.
+        // A real in-flight merge output is tracked (it is in
+        // `list_all_segment_metas`) and GC keeps it; the file written below is
+        // only registered, so a late GC would collect it and remove its
+        // `.managed.json` entry, leaving the sweep a file that looks like an
+        // untracked orphan. Waiting for a fresh GC task also waits for the
+        // earlier ones, since the segment updater runs them in order.
+        index
+            .writer()
+            .expect("writable content index")
+            .write()
+            .garbage_collect_files()
+            .wait()
+            .expect("drain queued garbage collection");
         use tantivy::Directory as _;
         let managed_id = "22222222222222222222222222222222";
         let managed_file = dir.join(format!("{managed_id}.store"));
@@ -3200,7 +3601,11 @@ mod tests {
             .unwrap();
         assert!(managed_file.exists());
         let (deleted, _failed) = index.sweep_orphan_segments();
-        assert_eq!(deleted, 0, "a registered segment file is not an orphan");
+        let managed_now = index.index.directory().list_managed_files();
+        assert_eq!(
+            deleted, 0,
+            "a registered segment file is not an orphan (managed={managed_now:?})"
+        );
         assert!(managed_file.exists(), "managed segment file was swept");
         index.commit().unwrap();
         drop(index);
