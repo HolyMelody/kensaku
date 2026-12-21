@@ -81,6 +81,36 @@ name:resume            content:"timeout"       -draft
 
 Full reference: [docs/USAGE.md](docs/USAGE.md).
 
+## Sampan Windows build（绿色包，一个文件夹）
+
+本仓的 Sampan 分支把 Kensaku 压成 Windows 上的免安装绿色包：一个 zip，解压出来就是一个自包含文件夹（三个 exe + VC 运行库 + 文档），不需要安装器、不需要管理员权限、不写系统目录。
+
+**和飞舟 Light 的分工：一个搜内容，一个搜名字**
+
+Kensaku 配套的另一个产品是 **[飞舟 Light](https://gitee.com/xyh0817/Sampan)**：它搜**文件名和文件夹名**（全盘约 200 万条名称常驻内存，`Ctrl+F9` 呼出，单 exe 托盘常驻）；Kensaku 搜**文件里面的字**（全文 BM25 + 拼音简繁 + 容错，索引落盘约 2.5 GB）。二者独立可装，装一个也能用，一起装才是"名字 + 内容"都覆盖。
+
+**装**
+
+1. 拿包：`kensaku-<版本>-win-x64.zip`（本仓打包：`pwsh -NoProfile -File packaging\package-kensaku.ps1`，产物在 `kensaku-build\release-dist\`；有发布页时下同名 zip）。
+2. 解压到任意可写目录，例如 `E:\app\Kensaku` 或 `%LOCALAPPDATA%\Programs\Kensaku`。不要在压缩包里直接运行。
+3. 跑一次部署脚本（可选，推荐）：
+
+   ```powershell
+   pwsh -NoProfile -File install-kensaku.ps1              # 快捷方式 + 应用列表条目 + 守护进程登录自启
+   pwsh -NoProfile -File install-kensaku.ps1 -NoAutostart  # 不挂自启
+   pwsh -NoProfile -File install-kensaku.ps1 -Uninstall    # 卸载入口，索引与配置保留
+   ```
+
+4. 校验（可选）：包内 `SHA256SUMS.txt`。当前包：`kensaku-1.0.20-win-x64.zip` 40,301,422 B，SHA-256 `8D09BDCB0C4D142016CF83007DD45F27CBF3A6D47B3B165EC5D09089A1B172FF`。
+
+**为什么自启的是守护进程不是界面**：索引同一时间只能有一个写入者。`kensaku-daemon` 无窗口常驻（空闲约 10 MB，扫盘峰值约 55 MB），独占索引并回答 GUI / `kensaku-cli` / MCP 的查询，所以第一次搜索就是热的（约 0.2 秒，冷启动 6 秒以上）；界面启动时自动接上同一个 daemon，关窗口不影响它继续扫。
+
+**升级**：三个 exe 必须一起换（GUI / `kensaku-cli` / `kensaku-daemon`），数据目录（`%APPDATA%\kensaku`）不动。混用旧版会让 CLI 连不上 daemon。
+
+**首次运行**若弹出 Windows「已保护你的电脑」，点 **更多信息 → 仍要运行**：本包没有代码签名证书。
+
+**卸载**只清快捷方式、登录自启和 `HKCU\...\Uninstall\Kensaku` 条目；索引与配置留在 `%APPDATA%\kensaku`，要彻底清除再手动删程序目录和数据目录。
+
 ## Install
 
 **[Download Kensaku](https://yjid.github.io/kensaku/)** for Windows, macOS, or Linux. The download page highlights the right build for your computer and shows the first-launch instructions.
