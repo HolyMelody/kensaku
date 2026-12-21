@@ -1,12 +1,16 @@
-# Kensaku 部署脚本：桌面/开始菜单快捷方式 + 索引守护进程登录自启
+# Kensaku 部署脚本：快捷方式 + 「设置 → 应用」卸载条目 + 索引守护进程登录自启
 #
 # 放在 kensaku.exe / kensaku-daemon.exe / kensaku-cli.exe 同一目录运行，
 # 路径全部由脚本自身位置推出，解压到任何目录、任何账户都能用：
 #
-#   pwsh -NoProfile -File install-kensaku.ps1                 装（快捷方式 + daemon 登录自启）
-#   pwsh -NoProfile -File install-kensaku.ps1 -NoAutostart     只放快捷方式
-#   pwsh -NoProfile -File install-kensaku.ps1 -NoShortcut      只挂 daemon 自启
-#   pwsh -NoProfile -File install-kensaku.ps1 -Uninstall       卸载（删快捷方式 + 自启，不删索引）
+#   pwsh -NoProfile -File install-kensaku.ps1                 装（桌面/开始菜单快捷方式 + 自启 + 应用列表条目）
+#   pwsh -NoProfile -File install-kensaku.ps1 -NoAutostart     只放快捷方式和应用条目
+#   pwsh -NoProfile -File install-kensaku.ps1 -NoShortcut      只挂 daemon 自启和应用条目
+#   pwsh -NoProfile -File install-kensaku.ps1 -Uninstall       卸载（删快捷方式、自启、应用条目；不删索引）
+#   pwsh -NoProfile -File install-kensaku.ps1 -Version 1.0.21  覆盖「设置 → 应用」里显示的版本号
+#
+# 装完之后：桌面上有 Kensaku 图标，开始菜单有「Kensaku」和「卸载 Kensaku」，
+# 「设置 → 应用」里有一条 Kensaku（可点卸载）。
 #
 # 为什么自启的是 daemon 而不是界面：索引只能有一个写入者。daemon 是纯后台，
 # 常驻约 60 MB，独占索引并回答 kensaku-cli / 豆包技能 / MCP 的查询，所以第一次
@@ -19,7 +23,8 @@
 param(
     [switch]$Uninstall,
     [switch]$NoShortcut,
-    [switch]$NoAutostart
+    [switch]$NoAutostart,
+    [string]$Version = '1.0.20'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -32,6 +37,11 @@ $launcher = Join-Path $here 'start-kensaku-daemon.vbs'
 $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $runValue = 'Kensaku Daemon'
 $shortcutName = 'Kensaku.lnk'
+$uninstallShortcutName = '卸载 Kensaku.lnk'
+# 「设置 → 应用」里的条目：有了它，别人装完能在系统里看到、也能一键卸掉。
+$arpKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Kensaku'
+$displayName = 'Kensaku'
+$publisher = 'HolyMelody'
 
 $desktop = [Environment]::GetFolderPath('Desktop')
 $startMenuDir = Join-Path ([Environment]::GetFolderPath('Programs')) 'Kensaku'
@@ -39,6 +49,8 @@ $shortcutPaths = @(
     (Join-Path $desktop $shortcutName),
     (Join-Path $startMenuDir $shortcutName)
 )
+$uninstallShortcut = Join-Path $startMenuDir $uninstallShortcutName
+$uninstallCommand = 'powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" -Uninstall' -f $PSCommandPath
 
 function New-Shortcut([string]$path, [string]$target, [string]$description) {
     $shell = New-Object -ComObject WScript.Shell
@@ -59,12 +71,22 @@ if ($Uninstall) {
     foreach ($p in $shortcutPaths) {
         if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force; "已删除快捷方式 $p" }
     }
-    if ((Test-Path -LiteralPath $startMenuDir) -and -not (Get-ChildItem -LiteralPath $startMenuDir -Force)) {
-        Remove-Item -LiteralPath $startMenuDir -Force
+    if (Test-Path -LiteralPath $uninstallShortcut) {
+        Remove-Item -LiteralPath $uninstallShortcut -Force
+        "已删除卸载快捷方式 $uninstallShortcut"
+    }
+    if (Test-Path -LiteralPath $startMenuDir) {
+        if (-not (Get-ChildItem -LiteralPath $startMenuDir -Force)) {
+            Remove-Item -LiteralPath $startMenuDir -Force
+        }
     }
     if (Get-ItemProperty -Path $runKey -Name $runValue -ErrorAction SilentlyContinue) {
         Remove-ItemProperty -Path $runKey -Name $runValue -Force
         "已移除登录自启（$runValue）"
+    }
+    if (Test-Path -LiteralPath $arpKey) {
+        Remove-Item -LiteralPath $arpKey -Recurse -Force
+        "已从「设置 → 应用」移除条目"
     }
     if (Test-Path -LiteralPath $launcher) { Remove-Item -LiteralPath $launcher -Force; "已删除隐藏启动器 $launcher" }
     if (Daemon-Running) { Stop-Process -Name 'kensaku-daemon' -Force; "已停止索引守护进程" }
@@ -84,7 +106,42 @@ if (-not $NoShortcut) {
         New-Shortcut -path $p -target $gui -description 'Kensaku：文件名 + 正文内容检索'
         "已创建快捷方式 $p"
     }
+    New-Shortcut -path $uninstallShortcut -target $PSCommandPath -description '卸载 Kensaku（保留索引）'
+    # 快捷方式指向脚本本身会被 WScript 当成文档打开，改成直接跑 powershell 卸载。
+    $shell = New-Object -ComObject WScript.Shell
+    $link = $shell.CreateShortcut($uninstallShortcut)
+    $link.TargetPath = 'powershell.exe'
+    $link.Arguments = '-NoProfile -ExecutionPolicy Bypass -File "{0}" -Uninstall -Confirm:$false' -f $PSCommandPath
+    $link.WorkingDirectory = $here
+    $link.Description = '卸载 Kensaku（保留索引与配置）'
+    $link.IconLocation = "$gui,0"
+    $link.Save()
+    [Runtime.InteropServices.Marshal]::ReleaseComObject($shell) | Out-Null
+    "已创建卸载快捷方式 $uninstallShortcut"
 }
+
+# 「设置 → 应用」条目：在系统里可查、可卸，不必回来看文档。
+$sizeKb = 0
+foreach ($f in $gui, $daemon, $cli) { $sizeKb += [int]((Get-Item -LiteralPath $f).Length / 1KB) }
+New-Item -Path $arpKey -Force | Out-Null
+$arpValues = [ordered]@{
+    DisplayName     = $displayName
+    DisplayVersion  = $Version
+    Publisher       = $publisher
+    InstallLocation = $here
+    DisplayIcon     = $gui
+    UninstallString = $uninstallCommand
+    QuietUninstallString = $uninstallCommand
+    InstallDate     = (Get-Date -Format 'yyyyMMdd')
+    EstimatedSize   = $sizeKb
+    NoModify        = 1
+    NoRepair        = 1
+}
+foreach ($k in $arpValues.Keys) {
+    $type = switch ($arpValues[$k]) { { $_ -is [int] } { 'DWord' } default { 'String' } }
+    New-ItemProperty -Path $arpKey -Name $k -Value $arpValues[$k] -PropertyType $type -Force | Out-Null
+}
+"已在「设置 → 应用」注册 $displayName $Version"
 
 if (-not $NoAutostart) {
     # wscript + 窗口样式 0：控制台程序在登录时不闪黑框。

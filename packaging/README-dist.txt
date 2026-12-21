@@ -18,10 +18,17 @@ Kensaku 1.0.20（Sampan 分支 · LC-28 分发）— Windows x64
      OCR 可选 → 窗口模式/外观 → 首次扫描 → 完成）。
   3. 想要「桌面图标 + 不用冷启动」就跑一次部署脚本（不需要管理员权限）：
 
-       pwsh -NoProfile -File install-kensaku.ps1               桌面/开始菜单快捷方式 + 索引守护进程登录自启
-       pwsh -NoProfile -File install-kensaku.ps1 -NoAutostart   只要快捷方式
+       pwsh -NoProfile -File install-kensaku.ps1               桌面/开始菜单快捷方式 + 应用列表条目 + 守护进程登录自启
+       pwsh -NoProfile -File install-kensaku.ps1 -NoAutostart   只要快捷方式和应用列表条目
        pwsh -NoProfile -File install-kensaku.ps1 -NoShortcut    只挂守护进程自启
-       pwsh -NoProfile -File install-kensaku.ps1 -Uninstall     撤掉快捷方式与自启，索引与配置都保留
+       pwsh -NoProfile -File install-kensaku.ps1 -Uninstall     撤掉快捷方式、自启、应用列表条目，索引与配置都保留
+
+     装完会在系统里留下三处可见入口：
+       * 桌面「Kensaku」图标
+       * 开始菜单「Kensaku」文件夹（Kensaku / 卸载 Kensaku）
+       * 「设置 → 应用 → 已安装的应用」里的 Kensaku 1.0.20（可直接点卸载）
+     卸载只清程序入口（快捷方式、自启、wscript 启动器、注册表条目），索引和配置留在
+     %APPDATA%\kensaku 不动；要彻底清除再手动删掉本目录与数据目录。
 
      为什么自启的是 kensaku-daemon 而不是界面：索引同一时间只能有一个写入者。daemon 是
      无窗口后台进程（常驻约 40–60 MB），独占索引并回答 GUI / kensaku-cli / MCP / 豆包技能的
