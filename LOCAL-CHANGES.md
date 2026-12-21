@@ -775,6 +775,41 @@ GUI / cli 两个 exe 的源码自 LC-30 未变，直接复用 LC-30 的 release 
 
 ---
 
+## LC-33 补齐「可卸载」：应用列表条目 + 卸载快捷方式（提交 `<LC-33 提交>`）
+
+对外的三个硬缺口里，本轮能自己闭环的是第二个：**没有安装器／开始菜单卸载入口**。原来的 `install-kensaku.ps1` 只放快捷方式和自启，卸载要靠读文档再手敲 `-Uninstall`，普通用户在系统里根本看不到这个软件。
+
+### 改动（只动 `packaging\`，不碰程序代码）
+
+| 文件 | 改动 |
+| --- | --- |
+| `packaging\install-kensaku.ps1` | 安装时写 `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Kensaku`（DisplayName / DisplayVersion / Publisher / InstallLocation / DisplayIcon / UninstallString / QuietUninstallString / InstallDate / EstimatedSize / NoModify=1 / NoRepair=1）；开始菜单加「卸载 Kensaku」快捷方式（TargetPath=`powershell.exe`，参数带 `-Uninstall`）；`-Uninstall` 分支同步删掉 ARP 键与卸载快捷方式；新增 `-Version` 参数覆盖显示版本 |
+| `packaging\README-dist.txt` | 安装节写清三处可见入口（桌面 / 开始菜单 / 设置-应用），并说明卸载只清入口、索引与配置保留 |
+| `docs\使用说明.md` | §1.1 组件表与 §1.1.1 从「做三件事」改为「做四件事」，补 `-Version` 用法 |
+
+### 实测（本机 `E:\app\Kensaku`，2026-12-21 22:4x）
+
+| 步骤 | 结果 |
+| --- | --- |
+| 安装 | 输出「已创建卸载快捷方式」「已在「设置 → 应用」注册 Kensaku 1.0.20」，`state --json` 报 `health=ok` |
+| 注册表核验 | `DisplayName=Kensaku`、`DisplayVersion=1.0.20`、`Publisher=HolyMelody`、`InstallLocation=E:\app\Kensaku`、`UninstallString=powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "E:\app\Kensaku\install-kensaku.ps1" -Uninstall`、`EstimatedSize=101887`（KB，三个 exe 合计）、`NoModify=1` |
+| 快捷方式核验 | 桌面 `Kensaku.lnk` 826 B；开始菜单 `Kensaku\卸载 Kensaku.lnk` 1404 B |
+| 卸载 | 逐条删掉两个 Kensaku 快捷方式、卸载快捷方式、`Run\Kensaku Daemon`、ARP 键、`start-kensaku-daemon.vbs`，并停掉守护进程；随后复查五项全部为 `False` |
+| 重装 | 五项全部重建，守护进程新 pid 21036，`health=ok` |
+| 重出包 | zip 40,301,422 B，SHA-256 `8D09BDCB0C4D142016CF83007DD45F27CBF3A6D47B3B165EC5D09089A1B172FF`（supersedes LC-32 的 `D7810817…C67B2`）；包内 `SHA256SUMS.txt`：`kensaku.exe` `58dbfb46…c3617`、`kensaku-cli.exe` `262eca11…0ba3a`、`kensaku-daemon.exe` `5498f9c9…faca3`、`install-kensaku.ps1` `6e066b19…7b852` |
+
+### 回滚
+
+- `git revert <LC-33 提交>`；脚本回退后重跑一次安装即可把 ARP 条目与卸载快捷方式从系统里清掉（或直接跑 `install-kensaku.ps1 -Uninstall` 再回退脚本）。
+- 不涉及二进制、索引格式、协议：程序和数据层无需回滚。
+
+### 仍未解决（诚实记录）
+
+- **代码签名**：没有证书，首次运行必遇 SmartScreen「未知发布者」，部分环境下 Defender 会拦。这是三个缺口里唯一必须花钱的。
+- **CI 出包**：仓库里没有 workflow，出包仍是本地手工 `package-kensaku.ps1`。上游有 `feat/auto-install-updates`、`feat/scoop-install` 两条分支可以跟进，但都需要先有自己的构建流水线才有意义。
+
+---
+
 ## 不做的事（明确记录，避免以后重复讨论）
 
 | 方案 | 为什么不做 |
