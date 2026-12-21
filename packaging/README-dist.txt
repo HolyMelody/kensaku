@@ -24,9 +24,10 @@ Kensaku 1.0.20（Sampan 分支 · LC-28 分发）— Windows x64
        pwsh -NoProfile -File install-kensaku.ps1 -Uninstall     撤掉快捷方式与自启，索引与配置都保留
 
      为什么自启的是 kensaku-daemon 而不是界面：索引同一时间只能有一个写入者。daemon 是
-     无窗口后台进程（常驻约 40–60 MB），独占索引并回答 kensaku-cli / MCP / 豆包技能的查询，
-     所以第一次搜索就是热的（约 0.2 秒，冷启动要 6 秒以上）。界面 kensaku.exe 用桌面快捷方式
-     按需打开，不占内存也不开机自启。
+     无窗口后台进程（常驻约 40–60 MB），独占索引并回答 GUI / kensaku-cli / MCP / 豆包技能的
+     查询，所以第一次搜索就是热的（约 0.2 秒，冷启动要 6 秒以上）。界面 kensaku.exe 用桌面
+     快捷方式按需打开，启动时自动接上同一个 daemon（本包 Windows 构建已支持；daemon 起不来
+     才退回界面自建索引），关窗口也不影响 daemon 继续扫。
      自启写在当前用户 HKCU\...\Run，值名 "Kensaku Daemon"，经 wscript 隐藏启动，登录时不闪黑框。
 
 运行依赖

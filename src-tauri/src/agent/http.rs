@@ -87,23 +87,10 @@ pub fn token_path(config_dir: &Path) -> PathBuf {
     config_dir.join("http.token")
 }
 
-/// Reads the HTTP token, generating and persisting one when absent.
+/// Reads the HTTP token, generating and persisting one when absent or when an
+/// older build left a predictable pid/timestamp token behind.
 pub fn ensure_token(config_dir: &Path) -> Result<String, String> {
-    let path = token_path(config_dir);
-    if let Ok(existing) = std::fs::read_to_string(&path) {
-        let token = existing.trim().to_string();
-        if !token.is_empty() {
-            return Ok(token);
-        }
-    }
-    let token = super::new_connection_token();
-    std::fs::write(&path, &token).map_err(|e| format!("write {}: {}", path.display(), e))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-    }
-    Ok(token)
+    super::ensure_connection_token(&token_path(config_dir))
 }
 
 /// Long-lived server state shared across connections.
@@ -471,11 +458,23 @@ fn handle_rest_search(request: &Request, state: &HttpState) -> HttpResponse {
         .unwrap_or(10);
 
     let payload = with_session(state, |session| {
+        // This route bypasses the MCP tool layer, so it must apply the same
+        // agent scope policy itself: reject caller `in:` scopes outside the
+        // configured roots, compose the roots in, and post-filter results.
+        let policy = match session.policy() {
+            Ok(policy) => policy,
+            Err(error) => return json!({"error": error}),
+        };
+        let query = match policy.scope_query(&query) {
+            Ok(query) => query,
+            Err(error) => return json!({"error": error}),
+        };
         match session.search_page(&query, limit, 0) {
             Ok(response) => {
                 let results: Vec<Value> = response
                     .results
                     .iter()
+                    .filter(|result| policy.path_allowed(&result.path))
                     .map(|result| {
                         json!({
                             "path": result.path,
@@ -851,7 +850,8 @@ mod tests {
         let first = ensure_token(&dir).unwrap();
         let second = ensure_token(&dir).unwrap();
         assert_eq!(first, second);
-        assert!(!first.is_empty());
+        assert_eq!(first.len(), crate::agent::CONNECTION_TOKEN_HEX_LEN);
+        assert!(first.bytes().all(|b| b.is_ascii_hexdigit()));
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -861,6 +861,137 @@ mod tests {
                 .mode();
             assert_eq!(mode & 0o777, 0o600);
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn scoped_search_state(tag: &str) -> (HttpState, PathBuf, PathBuf, PathBuf) {
+        use crate::config::KensakuConfig;
+        use crate::indexer::content::ContentIndex;
+        use crate::indexer::metadata_db::MetadataDb;
+        use crate::indexer::walker::FileEntry;
+        use std::time::UNIX_EPOCH;
+
+        let dir = temp_dir(tag);
+        let public = dir.join("public");
+        let private = dir.join("private");
+        std::fs::create_dir_all(&public).unwrap();
+        std::fs::create_dir_all(&private).unwrap();
+        let config = KensakuConfig {
+            watched_dirs: vec![dir.clone()],
+            agent_scoped_roots: vec![public.to_string_lossy().into_owned()],
+            ..KensakuConfig::default()
+        };
+        config.save_to(&dir).unwrap();
+
+        let db = MetadataDb::open_in_dir(&dir).unwrap();
+        {
+            let content_index = ContentIndex::new(&dir.join("index")).unwrap();
+            let files = [
+                (public.join("notes.txt"), "public needle note"),
+                (private.join("secret.txt"), "private needle secret"),
+            ];
+            for (idx, (path, content)) in files.iter().enumerate() {
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                std::fs::write(path, content).unwrap();
+                let modified = std::fs::metadata(path)
+                    .unwrap()
+                    .modified()
+                    .unwrap()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs();
+                let extension = Path::new(&name).extension().and_then(|ext| ext.to_str());
+                db.upsert(&FileEntry {
+                    id: idx as u64 + 1,
+                    path: path.clone(),
+                    name: name.clone(),
+                    extension: crate::indexer::walker::intern_extension(extension),
+                    size: content.len() as u64,
+                    modified,
+                    is_dir: false,
+                    dev: 0,
+                    ino: 0,
+                    char_bloom: crate::search::fuzzy::compute_char_mask(&name),
+                    content_pending: false,
+                })
+                .unwrap();
+                content_index
+                    .add_or_update(
+                        path,
+                        &name,
+                        content,
+                        modified,
+                        content.len() as u64,
+                        extension,
+                    )
+                    .unwrap();
+            }
+            content_index.commit().unwrap();
+        }
+        drop(db);
+
+        let index = HeadlessIndex::open_at(&dir).expect("open scoped headless index");
+        let state = HttpState {
+            session: Mutex::new(Some(AgentSessionState {
+                daemon: false,
+                index: Some(Box::new(index)),
+            })),
+            token: "test-token".to_string(),
+            shutdown: Arc::new(AtomicBool::new(false)),
+            active: AtomicUsize::new(0),
+        };
+        (state, dir, public, private)
+    }
+
+    fn rest_search_request(query: &str) -> Request {
+        let encoded: String = query
+            .bytes()
+            .map(|byte| match byte {
+                b' ' => "+".to_string(),
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'/' | b'~' => {
+                    (byte as char).to_string()
+                }
+                _ => format!("%{byte:02X}"),
+            })
+            .collect();
+        Request {
+            method: "GET".to_string(),
+            path: "/search".to_string(),
+            target: format!("/search?q={encoded}"),
+            accept_sse: false,
+            token: Some("test-token".to_string()),
+            body: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn rest_search_enforces_agent_scope() {
+        let (state, dir, public, private) = scoped_search_state("rest-scope");
+
+        let response = handle_rest_search(&rest_search_request("needle"), &state);
+        assert_eq!(response.status, 200);
+        let payload: Value = serde_json::from_slice(&response.body).unwrap();
+        let expected = public.join("notes.txt").to_string_lossy().into_owned();
+        let paths: Vec<&str> = payload["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|result| result["path"].as_str().unwrap())
+            .collect();
+        assert_eq!(paths, vec![expected.as_str()]);
+        assert_eq!(payload["returned"], 1);
+
+        let forbidden = format!("needle in:\"{}\"", private.to_string_lossy());
+        let response = handle_rest_search(&rest_search_request(&forbidden), &state);
+        let payload: Value = serde_json::from_slice(&response.body).unwrap();
+        let error = payload["error"].as_str().unwrap();
+        assert!(
+            error.contains("outside the configured agent scope"),
+            "out-of-scope in: token must be rejected, got: {error}"
+        );
+        assert!(payload.get("results").is_none());
+
+        drop(state);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

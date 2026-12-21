@@ -362,10 +362,10 @@ pub fn run() {
         }
     }
 
-    #[cfg(unix)]
+    // One process owns the index: when a daemon answers (or can be started next
+    // to this executable) the GUI becomes a read-only client of it, so the
+    // window and the CLI/MCP callers never race for the index writer lock.
     let daemon_available = crate::daemon::DaemonClient::ensure();
-    #[cfg(not(unix))]
-    let daemon_available = false;
 
     // The GUI always takes its own lock, daemon or not. The daemon lock is a
     // different file: it guards the index owner, not the window.

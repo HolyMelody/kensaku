@@ -37,11 +37,11 @@ auto-launch = "0.6"
 parking_lot = "0.13"
 libc = "0.2"
 open = "5"
-rusqlite = { version = "0.43", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 regex = "1"
 sha2 = "0.11"
 rayon = "1.10"
-lopdf = "0.47.0"
+lopdf = "0.48.0"
 quick-xml = "0.42.0"
 zip = "9.1.0"
 ureq = { version = "2", features = ["tls", "json", "native-certs"] }
@@ -56,6 +56,7 @@ paddleocr_rs_onnx = { version = "0.2.8", default-features = false, optional = tr
 ort = { version = "2.0.0-rc.15", optional = true, features = ["load-dynamic"] }
 interprocess = "2.4.7"
 base64 = "0.23"
+getrandom = "0.3"
 tree-sitter = "0.27"
 tree-sitter-rust = "0.24"
 tree-sitter-python = "0.25"
@@ -84,7 +85,7 @@ cfb = "0.16"
 # Direct process enumeration for the webview cleanup: taskkill rejects a
 # `PPID eq` filter ("The search filter cannot be recognized"), so the child
 # scan has to run in-process via the Toolhelp32 snapshot API.
-windows = { version = "0.62", features = [
+windows = { version = "0.101", features = [
   "Win32_Foundation",
   "Win32_System_Diagnostics_ToolHelp",
   "Win32_System_ProcessStatus",

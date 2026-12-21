@@ -217,13 +217,12 @@ mod tests {
 /// macOS keeps indexing in the app process: the GUI received the TCC folder
 /// grant from the native picker, and a separately launched helper has a
 /// different process identity, so macOS can prompt again for the same folders.
-/// Linux keeps the warm-sidecar path.
-#[cfg(unix)]
+/// Linux and Windows keep the warm-sidecar path: one process owns the index,
+/// the GUI and the CLI/MCP clients only ask it.
 fn daemon_spawn_allowed_on(os: &str) -> bool {
     os != "macos"
 }
 
-#[cfg(unix)]
 fn daemon_spawn_allowed() -> bool {
     daemon_spawn_allowed_on(std::env::consts::OS)
 }
@@ -232,7 +231,6 @@ fn daemon_spawn_allowed() -> bool {
 ///
 /// An empty value counts as unset: shells and desktop files often carry
 /// `VAR=` for a variable they mean to clear.
-#[cfg(unix)]
 fn no_daemon_requested(value: Option<&std::ffi::OsStr>) -> bool {
     value.is_some_and(|v| !v.is_empty())
 }
@@ -241,7 +239,6 @@ fn no_daemon_requested(value: Option<&std::ffi::OsStr>) -> bool {
 pub struct DaemonClient;
 
 impl DaemonClient {
-    #[cfg(unix)]
     pub fn ensure() -> bool {
         // An already-running daemon is always preferred: it owns the index and
         // gives the GUI/CLI/MCP the warm path. On macOS we only ever *use* such
@@ -270,10 +267,22 @@ impl DaemonClient {
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null());
+            #[cfg(windows)]
+            {
+                // A console-subsystem helper started from a GUI process would
+                // flash a console window; keep it invisible.
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                command.creation_flags(CREATE_NO_WINDOW);
+            }
             if command.spawn().is_err() {
                 return false;
             }
-            for _ in 0..40 {
+            // Windows: the daemon has to be up (token written, named pipe
+            // listening) before the caller turns into a read-only client, and
+            // the first crawl of a large index can outlast the old 2 s budget.
+            let attempts = if cfg!(windows) { 200 } else { 40 };
+            for _ in 0..attempts {
                 std::thread::sleep(std::time::Duration::from_millis(50));
                 if request("ping", serde_json::json!({})).is_ok() {
                     return true;
@@ -281,11 +290,6 @@ impl DaemonClient {
             }
         }
 
-        false
-    }
-
-    #[cfg(not(unix))]
-    pub fn ensure() -> bool {
         false
     }
 
@@ -454,22 +458,32 @@ impl DaemonClient {
     }
 }
 
-#[cfg(all(unix, not(target_os = "macos")))]
+/// Where the helper daemon lives: next to this executable first (the shipped
+/// package keeps them together), then `PATH`, then the usual build outputs.
 fn daemon_binary_path() -> Option<std::path::PathBuf> {
-    let name = "kensaku-daemon";
+    let name = if cfg!(windows) {
+        "kensaku-daemon.exe"
+    } else {
+        "kensaku-daemon"
+    };
     let mut candidates = Vec::new();
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
         candidates.push(dir.join(name));
     }
-    if let Ok(path) = std::env::var("PATH") {
-        for dir in path.split(':') {
-            candidates.push(std::path::PathBuf::from(dir).join(name));
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            candidates.push(dir.join(name));
         }
     }
-    candidates.push(std::path::PathBuf::from("src-tauri/target/debug").join(name));
-    candidates.push(std::path::PathBuf::from("src-tauri/target/release").join(name));
-    candidates.push(std::path::PathBuf::from("cli/target/debug").join(name));
+    for dir in [
+        "src-tauri/target/debug",
+        "src-tauri/target/release",
+        "cli/target/debug",
+        "cli/target/release",
+    ] {
+        candidates.push(std::path::PathBuf::from(dir).join(name));
+    }
     candidates.into_iter().find(|path| path.is_file())
 }

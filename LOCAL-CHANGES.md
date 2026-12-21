@@ -648,6 +648,42 @@
 
 ---
 
+## LC-30 收尾七项：同步上游（`2217a30..ded8d14`）、Windows 上 GUI 改走守护进程、部署脚本入包、重建与分发（提交 `<LC-30 代码提交>`）
+
+上游 `yjid/kensaku` 在分叉点 `2217a305` 之后新增 4 个提交，本轮全部并入 `sampan/pro`（`git merge --no-ff upstream/master`，无冲突）：
+
+| 上游提交 | 内容 | 对本分支的影响 |
+| --- | --- | --- |
+| `fa84963` | `lopdf` 0.47 → 0.48 | 只动 `Cargo.lock`/`Cargo.toml`，PDF 提取行为未变 |
+| `e228583` | `rusqlite` 0.43 → 0.44 | 元数据库 API 兼容，`cargo check` 通过 |
+| `9d3b8b7` | `windows` 0.62.2 → 0.101.0 | 大幅跳版；本分支没有直接使用该 crate 的类型，编译通过 |
+| `ded8d14` | 安全修复 #282：agent scope 在所有传输层生效、`open_file` 只开索引内文件、daemon/HTTP token 改用 OS CSPRNG（64 hex，旧 pid/时间戳 token 载入时轮换） | **行为变化**：daemon `search` RPC 与 HTTP `/search` 会把 `agent_scoped_roots` 组合进查询并后置过滤；token 格式变了，新旧二进制不能混跑（升级必须同时换 cli/daemon/GUI） |
+
+本分支自己的两项改动：
+
+1. **Windows 上 GUI 不再自己建索引，改走守护进程**（`src-tauri/src/daemon.rs`、`lib.rs`）：去掉 `daemon_available` 的 `#[cfg(not(unix))] = false`，`DaemonClient::ensure()`、`daemon_spawn_allowed*()`、`daemon_binary_path()` 不再受 `cfg(unix)` 限制；Windows 上按 `kensaku-daemon.exe` 找同级目录 → `PATH` → 构建产物，`CommandExt::creation_flags(CREATE_NO_WINDOW)` 避免黑框，就绪等待放宽到 10 s（200×50 ms）。效果：GUI 与 CLI/MCP 共用同一个索引写入者，二者不再各持一个索引器。
+2. 部署脚本与可复现打包：`packaging/install-kensaku.ps1`（快捷方式 + `HKCU\...\Run\Kensaku Daemon` → `wscript start-kensaku-daemon.vbs`，窗口样式 0；`-NoAutostart`/`-NoShortcut`/`-Uninstall`）、`packaging/package-kensaku.ps1`（组包 + 重算 `SHA256SUMS.txt`）、`packaging/README-dist.txt`。
+
+### 验证
+
+| 项 | 结果 |
+| --- | --- |
+| 类型检查 | `cargo check --manifest-path src-tauri\Cargo.toml` EXIT=0（5m54s，`logs2\check-lc30.log`）；`cli\Cargo.toml` EXIT=0（3m45s，`logs2\check-cli-lc30.log`） |
+| 构建 | `build-lc30-release.ps1`：GUI `--features tauri/custom-protocol` EXIT=0 / 29m03s（`logs2\build-lc30-gui.exit`），cli + daemon EXIT=0 / 29m09s（`logs2\build-lc30-cli.exit`） |
+| 产物 | `kensaku.exe` 42,468,864 B、`kensaku-cli.exe` 32,955,904 B、`kensaku-daemon.exe` 28,931,072 B；dist zip 40,300,890 B，SHA-256 `E87B9F57ECC78B0C32FF473F65CF9BCB0E1FBED39009AD6602386AABD7883B60` |
+| 安装 | 装到 `E:\app\Kensaku`，跑 `install-kensaku.ps1`：快捷方式指向该目录、`HKCU\...\Run\Kensaku Daemon` → `wscript "E:\app\Kensaku\start-kensaku-daemon.vbs"`，`state --json` 报 `health=ok`，`daemon.token` 为 64 字符新格式 |
+| 查询 | 升级后 CLI 走 daemon：`报告` 237 / 139 / 189 ms 三次均有命中；关掉 GUI 后再查 `资本论` 545 ms 仍有命中 |
+| GUI 接守护进程 | 新版 GUI 启动后 `kensaku.log` 只多出 `starting kensaku 1.0.20` + `config loaded` 两行，**没有**新的 `scan: walk` —— 说明它没有自建索引器；此时进程里只有 daemon 持有索引（GUI 48 MB，daemon 空闲 trim 到 9–10 MB）；`Stop-Process kensaku` 后 daemon 存活、CLI 照常服务 |
+
+### 回滚
+
+- 上游合并：`git reset --hard <merge 前的 backup/pre-upstream-20261221>`（或 `git revert -m 1 <merge 提交>`）。
+- 两项本地改动各自独立：`git revert <LC-30 代码提交>` 会把 GUI 恢复成「Windows 自建索引」的行为（`ensure()` 回到 `cfg(unix)`）；部署脚本目录 `packaging/` 可整目录删除，只影响分发，不影响运行。
+- 二进制：回滚 = 用 LC-27/LC-28 的 `target-msvc\release\` 产物覆盖，或重编 `build-release-lc28-embed.ps1` + `build-cli-release-lc28.ps1`。
+- 注意：因为 token 格式变了，回滚必须三件一起换（GUI / cli / daemon），否则 CLI 连不上 daemon、退回本地只读打开。
+
+---
+
 ## 不做的事（明确记录，避免以后重复讨论）
 
 | 方案 | 为什么不做 |
