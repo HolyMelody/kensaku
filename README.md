@@ -91,7 +91,7 @@ Kensaku 配套的另一个产品是 **[飞舟 Light](https://gitee.com/xyh0817/S
 
 **装**
 
-1. 拿包：`kensaku-<版本>-win-x64.zip`（本仓打包：`pwsh -NoProfile -File packaging\package-kensaku.ps1`，产物在 `kensaku-build\release-dist\`；有发布页时下同名 zip）。
+1. 下载：**[kensaku-1.0.20-win-x64.zip](https://github.com/HolyMelody/kensaku/releases/tag/sampan-v1.0.20)**（40,301,422 B，SHA-256 `8D09BDCB0C4D142016CF83007DD45F27CBF3A6D47B3B165EC5D09089A1B172FF`）。要自己出包：`pwsh -NoProfile -File packaging\package-kensaku.ps1`，产物在 `kensaku-build\release-dist\`。
 2. 解压到任意可写目录，例如 `E:\app\Kensaku` 或 `%LOCALAPPDATA%\Programs\Kensaku`。不要在压缩包里直接运行。
 3. 跑一次部署脚本（可选，推荐）：
 
@@ -101,7 +101,7 @@ Kensaku 配套的另一个产品是 **[飞舟 Light](https://gitee.com/xyh0817/S
    pwsh -NoProfile -File install-kensaku.ps1 -Uninstall    # 卸载入口，索引与配置保留
    ```
 
-4. 校验（可选）：包内 `SHA256SUMS.txt`。当前包：`kensaku-1.0.20-win-x64.zip` 40,301,422 B，SHA-256 `8D09BDCB0C4D142016CF83007DD45F27CBF3A6D47B3B165EC5D09089A1B172FF`。
+4. 校验（可选）：包内 `SHA256SUMS.txt`。
 
 **为什么自启的是守护进程不是界面**：索引同一时间只能有一个写入者。`kensaku-daemon` 无窗口常驻（空闲约 10 MB，扫盘峰值约 55 MB），独占索引并回答 GUI / `kensaku-cli` / MCP 的查询，所以第一次搜索就是热的（约 0.2 秒，冷启动 6 秒以上）；界面启动时自动接上同一个 daemon，关窗口不影响它继续扫。
 
