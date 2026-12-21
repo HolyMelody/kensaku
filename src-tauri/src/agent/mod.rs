@@ -1328,8 +1328,12 @@ mod scope_tests {
 
         let scoped = policy.scope_query("needle").unwrap();
         assert!(scoped.contains("needle"), "got: {scoped}");
+        // Windows roots contain backslashes and the query lexer treats them as
+        // escapes, so the composed token carries the escaped spelling. Compare
+        // against that instead of the raw path, or this test only passes on
+        // POSIX paths.
         assert!(
-            scoped.contains(&format!("in:\"{root_string}\"")),
+            scoped.contains(&format!("in:\"{}\"", escape_query_value(&root_string))),
             "roots must be composed into the query, got: {scoped}"
         );
 

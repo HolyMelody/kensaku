@@ -684,6 +684,27 @@
 
 ---
 
+## LC-31 首次跑通全量单测（提交 `<LC-31 代码提交>`）
+
+此前从未跑过单测（LC-30 那轮 `cargo test --lib daemon::` 被工具超时杀掉，没有结果）。本轮用 release profile 复用已构建的产物，脚本 `kensaku-notes\run-lc31-tests.ps1`，分两段跑：先 cli workspace 再 src-tauri lib。
+
+| 段 | 结果 |
+| --- | --- |
+| cli / daemon 单测 | 编译 EXIT=0（5m50s）；**`running 0 tests`** —— CLI 和 daemon 两个 crate 里一条单测都没有，守护进程的协议、token、scope 逻辑全靠 src-tauri 那边的测试和实机验证兜着 |
+| src-tauri lib 单测 | 首次：671 个，655 过 / 2 失败 / 14 忽略；修完两处后：**657 过 / 0 失败 / 14 忽略**，12.46s |
+| 忽略的 14 个 | 全是有前置条件的重型测试（真模型 `KENSAKU_MODEL_DIR`、OCR 包 `KENSAKU_OCR_PACK_DIR`、1M 结果 facet 基准、latency 报表），不是被藏起来的失败 |
+
+首次失败的两条，性质不同，都已定位：
+
+1. `agent::mcp::tests::index_state_separates_units_model_from_active_model` —— **环境依赖，不是代码 bug**。`HeadlessIndex::state()` 会先试 `daemon::request("index_state")`，本机 daemon 正在跑，于是测试读到的是用户的真实索引（`semantic_units=0`、`model_id=null`），不是 fixture。停掉 daemon 后该测试立即通过。处理：测试统一用 `KENSAKU_NO_DAEMON=1` 跑（`daemon::request` 见到该变量直接返回 Err），已写进 `run-lc31-tests.ps1`；CI 上本来没有 daemon，不受影响。
+2. `agent::scope_tests::scope_query_validates_and_composes_configured_roots` —— **上游的 Windows 可移植性 bug**（`ded8d14` 引入）。`compose_query_scoped` 会把路径里的 `\` 转义成 `\\`（查询词法要求），但断言拿未转义的 `root_string` 去比对，只有在 POSIX 路径下才成立。修法：断言改成 `escape_query_value(&root_string)`，只动测试，不动实现。
+
+### 回滚
+
+- 两个测试修复都是独立的：`git revert <LC-31 代码提交>` 即可；不涉及二进制，不需要重编发布包（`cargo test` 与 release 产物无耦合）。
+
+---
+
 ## 不做的事（明确记录，避免以后重复讨论）
 
 | 方案 | 为什么不做 |
