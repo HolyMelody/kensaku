@@ -400,6 +400,63 @@
 
 ---
 
+## LC-26 收尾五项：`--json` 编码加固 + `snippet_truncated`、`retry_count` 清零、重建与待推送范围（提交 `2dae3e9`）
+
+**触发**：LC-25 之后的五项边角——① `kensaku-cli search --json` 的 snippet 截断产生非法 JSON；② `retry_count` 成功后不清零；③ 收尾核对（debug / release 重编到 HEAD、全量 lib、smoke 18/18、注册表与进程、夹具归档）；④ 不 push，列出 `2217a30..HEAD` 的待推送提交；⑤ 文档与回执。
+
+### LC-26-1 `search --json` 非法 JSON：根因改判为管道按 GBK 解码，输出改纯 ASCII + `snippet_truncated`
+
+- **复现与根因**：旧二进制的 `search mz --json` 原始字节是**合法 UTF-8 JSON**——夹具 4381 B（`logs2\lc26-fixture-mz-before.json`）、user-data 85917 B（`logs2\lc26-cli-mz-before.json`），`json.loads(raw.decode('utf-8'))` 均通过。同一份字节按 cp936（GBK）解码才坏：严格解码直接 `UnicodeDecodeError`；宽松解码（`errors='replace'`，管道读取器的典型行为）报 `JSONDecodeError: Expecting ',' delimiter: line 98 column 42`（夹具）/ `Expecting property name enclosed in double quotes: line 448 column 45`（user-data），见 `logs2\lc26-before-after-encodings.txt`。机制：GBK 双字节字符的尾字节可以是 0x5C（`\`），把 `\"` 的转义反斜杠吞掉，留下裸引号。即缺陷不在 `serde_json` 序列化，而在**输出不是代码页自洽的**：任何按 cp936 解码 native stdout 的 Windows 管道都会打坏含中文 + 引号的记录。
+- **改动（`src-tauri/src/cli.rs`）**：新增 `render_json<T: Serialize>` + `escape_non_ascii`——`to_string_pretty` 之后把每个非 ASCII 字符写成 `\uXXXX`（BMP 之外写 UTF-16 代理对），`run_search` / `run_state` / `run_index` 三个 `--json` 分支统一走它。输出纯 ASCII，与任何 ANSI 代码页自洽；默认（非 `--json`）的 `path<TAB>score<TAB>snippet` 文本输出不变。
+- **`snippet_truncated`**（与 MCP search 工具同名字段）：`content.rs::SnippetHit` 增 `truncated`——`hit_from_text` 为 `safe_start > 0 || safe_end < text.len()`，`delimited_row_hit` 为 `row.len() > ROW_SNIPPET_BYTES`；`search/mod.rs::SearchResult` 增 `#[serde(default)] pub snippet_truncated: bool`，`search_response_with_snippets` 写 `hit.truncated`（5 处 `SearchResult` 字面量补 `false`）；`src/types.ts` 同步可选字段；`docs/AGENTS.md` CLI 段说明纯 ASCII 输出与 `snippet_truncated`。
+- **顺带修掉的切片越界隐患（`content.rs::span_in_cleaned`）**：原先拿 `cleaned.to_lowercase()` 的字节偏移直接切 `cleaned`（`İ` 小写成 `i`+组合点，字节/字符长度都会变，偏移可能落在字符中间 → panic）。改为逐字符小写并记录每个小写字符来自 `cleaned` 的哪个字符，span 恒落在字符边界上，且对这类文本仍精确。
+- **单测（6 条，全部在默认 feature `cargo test --lib` 内）**：
+  - `cli.rs`：`json_output_stays_ascii_and_round_trips_chinese_quotes_newlines_and_long_text`（中文 / 双引号 / 反斜杠 / 制表 / CRLF / emoji / «» / 400×CJK 长串的 `SearchResponse` 往返，断言纯 ASCII、`\uXXXX` 与代理对、往返后字段相等，以及不带 `snippet_truncated` 的旧记录仍可反序列化为 `false`）、`ascii_json_is_left_byte_identical`；
+  - `content.rs`：`snippet_hit_marks_clipped_windows_and_keeps_short_text_whole`（短文本不截断；双侧 / 单侧截断与 `...` 对应；长 CSV 行截断；短行不截断）、`span_in_cleaned_tolerates_lowercase_length_changes`（`İstanbul needle` 的 span 精确等于 `(12, 18)`）；
+  - `metadata_db.rs`：见 LC-26-2。
+- **实测（本轮重编的 debug `kensaku-cli.exe`，10:44:06 / `280C4DC5…52DF`）**：
+  - 夹具 `kensaku-notes\lc26-json-fixture`（生成器 `py\lc26_json_fixture.py`；`mz-中文引号换行.txt` 含 `*mz*`、双引号、反斜杠、制表、`\r\n`、emoji；`mz-超长单行.txt` >64 KiB 单行；`mz-weird.json` 内含中文 / 引号 / 换行 / emoji）：`search mz --json --limit 20` → 3 条 Both，4638 B、`ascii_only True`，utf-8 / cp936 / cp936(replace) 三种解码全部合法且载荷逐字段相等（`logs2\lc26-fixture-verify-after.txt`、`lc26-fixture-mz-after.json`）；`mz-中文引号换行.txt` snippet 48 字 `truncated True`，`mz-weird.json` 89 字 `True`，`mz-超长单行.txt` snippet `None` `False`（见「已知边界」）。
+  - PowerShell 管道 `kensaku-cli search mz --json | python -c "import json,sys;json.load(sys.stdin)"`：夹具 `FIXTURE_PIPE_OK 3 [True, False, True]`，user-data `USERDATA_PIPE_OK 226 100`（`logs2\lc26-pipe-fixture-after.txt`、`lc26-pipe-userdata-after.txt`）。
+  - user-data（`--limit 100`）：93712 B、`ascii_only True`、100 条全部带布尔 `snippet_truncated`（3 条 `True`）、cp936 解码后与 utf-8 载荷相等（`logs2\lc26-userdata-verify-after.txt`、`lc26-userdata-mz-after.json`）。
+  - `state --json` 521 B（`E:\\\u8003\u7814` 转义），ASCII（`logs2\lc26-state-after.json`）；夹具 `index --json` ASCII。
+- **已知边界（未修，记为 NOT RUN）**：`mz-超长单行.txt` 的单行 >64 KiB 且 `mz` 在 64 KiB 之后，`snippet_hit` 读窗 `SNIPPET_READ_LIMIT = 64 KiB` 只能读到首 64 KiB，命中后再回文本里找找不到 → snippet 为 `None`（`snippet_truncated` 为 `False`）。既有行为，本轮不改（放大读窗或流式定位属另一项改动）。
+
+### LC-26-2 `retry_count` 成功后不清零：影响评估 + 成功清零 + 一次性迁移
+
+- **影响评估**：`retry_count` 只在 `indexer/metadata_db.rs` 内读写（`grep -rn retry_count src-tauri/src` 除该文件外 0 命中）；不进 `state --json`、`doctor`、MCP 或任何 UI 字段（前端底栏「N 个问题」来自 `doctor.summary.warn+fail`，与它无关），`content_pending` 也没有展示字段。所以那 30 行「历史痕迹」不会误导 UI 或 `content_pending` 计数；但语义上仍是错的（成功之后计数应归零），并且会被后来的「pending 统计 / 放弃计数」口径误读，因此修掉。
+- **改动（`src-tauri/src/indexer/metadata_db.rs`）**：
+  - `clear_content_pending` 的 SQL 改为 `UPDATE nodes SET content_pending = 0, retry_count = 0 WHERE path = ?1`。成功路径（`indexer/mod.rs` 1035 name-only、1457 抽取成功、1540 pending_images 收尾）本来都走它。
+  - 放弃路径走 `record_retry`（达到 `MAX_EXTRACTION_ATTEMPTS = 3` 时置 `content_pending = 0` 并返回 false，随后 `set_content_skip`），不经过 `clear_content_pending`，故放弃行的 `retry_count = 3` 保留。
+  - `open_at` 增一次性清扫：`meta.retry_count_semantics` 缺失/不为 `'2'` 时执行 `UPDATE nodes SET retry_count = 0 WHERE retry_count > 0 AND content_pending = 0 AND content_skip IS NULL`，随后写入 `'2'`，之后不再执行。
+- **权衡（如实记录）**：LC-25 之前被放弃但没有 `content_skip` 的旧行（`pending = 0`、`retry_count = 3`、`skip IS NULL`）会被这次清扫归零。这类行不再被重试靠的是 `content_pending = 0` 而不是 `retry_count`，所以归零可接受；LC-25 起放弃行一律带 `content_skip`，不会再被清扫。
+- **单测**：`retry_count_resets_on_success_and_survives_a_give_up`（两次失败后成功 → 0；三次失败放弃 → 保留 3 且 `pending = 0`；仍 pending → 保留计数）、`open_sweeps_stale_retry_counts_once_keeping_pending_and_skipped_rows`（无标记的旧库重开后：普通行清零、pending 行保留、有 skip 行保留；再次打开不动新计数，标记为 `'2'`）。
+- **user-data 实测**：清扫前备份 `kensaku-notes\backup\metadata.db`；新 CLI 打开后 `logs2\lc26-census.txt`：`files=23490 content_pending=1 -> 0 retry_count>0 -> 0`、`content_skip` 全 `(none)`；`logs2\lc26-meta-check.txt`：before `(retry>0=30, pending=0, skip=0)`（27×1、3×2）→ after `(0, 0, 0)`，meta 出现 `('retry_count_semantics', '2')`，其余键（`embedding_dim` / `image_hash_version` / `model_id`）不变。
+
+### LC-26-3 收尾核对
+
+| 项 | 结果 |
+| --- | --- |
+| 全量 lib（默认 feature） | **644 passed / 0 failed / 14 ignored**，EXIT=0（`logs2\full-test-lc26.log`；LC-25 基线 638，+6）。复测时既有用例 `orphan_sweep_with_grace_keeps_young_files_and_managed_segments` 在并行满载下失败过一次（`deleted=1` vs 0；该用例本轮未改），单跑与整套复跑均通过，留观 |
+| 定向 7 条 | 7/7 passed（`logs2\lc26-focused.log`） |
+| 前端 | `tsc --noEmit` EXIT=0（`logs2\fe-tsc-lc26.log`）；`vitest run src/components/CloseoutA11y.test.tsx` **6 passed**（`logs2\fe-a11y-lc26.log`；release 编译占满 4 job 时 forks worker 60 s 起不来，构建结束后复跑 13 s 通过，非测试失败）；`bun run build` EXIT=0（`logs2\fe-dist-lc26.log`） |
+| smoke | **18 passed / 0 failed**，SMOKE_EXIT=0（`logs2\smoke-lc26.txt`） |
+| debug 重编 | `kensaku.exe` 57,401,344 B 10:40:35 `687054F5BB569DB98AB71110610396F9AAF692568A96B2DF0897854944D05864`；`kensaku-cli.exe` 67,089,920 B 10:44:06 `280C4DC57C70BE1D41DB1B93B6974522D444C6EDF155F4C9E64B561A66D652DF`；`kensaku-daemon.exe` 66,583,040 B 10:44:09 `96ED20BEFFD48B76DB5EC92E72D48AA80F819835C4263FA3E8794C2197E73DB6`（`logs2\build-debug-lc26.exit` GUI=0 CLI=0 6m21s） |
+| release 重编 | `kensaku.exe` **41,559,040 B** 10:59:50，SHA256 `F71D4A343A7463ED1815A2BE4A2680C00AC2E5CA939E55335BA788080AF283FC`（`logs2\build-release-lc26.exit` EXIT=0 15m28s；依赖已编译，仅重编 kensaku crate） |
+| release 轻量冒烟 | 以夹具数据目录启动：进程存活、窗口标题 `Kensaku`、`Responding=True`、crawl 0.1 s 完成、强制结束后无残留（`logs2\lc26-release-smoke.txt`）；未重跑 UIA 窗口级交互（本轮无 UI 改动） |
+| 注册表 | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 12 个值，无 kensaku 项 |
+| 进程 | 无 kensaku 进程；无 `python -m http.server`，1420 端口无监听 |
+| 夹具 | `gui-test\data` 已于 LC-23 归档为 `gui-test\fixture-data-archived-20261218`，没有新的 live 夹具目录落在仓库或 `gui-test`；LC-26 夹具在仓库外 `kensaku-notes\lc26-json-fixture`（3 个文本文件 + 索引，作证据保留） |
+
+### 回滚
+
+代码与台账各一个提交：`git revert 2dae3e9`（代码；台账提交 `docs: LC-26 ledger entry` 单独 revert）。数据层无需回滚：`retry_count_semantics = '2'` 只是清扫标记，旧代码忽略该键；被清零的 30 行历史计数可用 `kensaku-notes\backup\metadata.db`（清扫前副本，与 `user-data\metadata.db` 同目录结构）覆盖恢复。`snippet_truncated` 为新增响应字段，旧调用方忽略。
+
+### 重放顺序（补充）
+
+`… → 29e7dd8 (LC-25 代码) → 13ffbbb (LC-25 台账) → 2dae3e9 (LC-26 代码) → LC-26 台账提交（`docs: LC-26 ledger entry`）`
+
+---
+
 ## 不做的事（明确记录，避免以后重复讨论）
 
 | 方案 | 为什么不做 |
