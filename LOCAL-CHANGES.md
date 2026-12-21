@@ -760,7 +760,18 @@ fn dispatch(line: &str, token: &str, manager: &IndexerManager) -> Option<Dispatc
 ### 待办（本轮未做）
 
 - `cli/src/main.rs`（CLI 客户端）仍无单测。
-- 发布包 `kensaku-1.0.20-win-x64.zip` 是 LC-30 时打的，里面的 `kensaku-daemon.exe` 还是 LC-32 之前的版本；下次出包需重打（`packaging\package-kensaku.ps1`），届时 SHA-256 会变。
+
+### 重新出包
+
+LC-30 那个 zip 里的 daemon 是本轮之前的版本，因此按 `packaging\package-kensaku.ps1` 重打了一次，包内 daemon 已换成本轮产物：
+
+| 项 | 值 |
+| --- | --- |
+| 文件 | `kensaku-1.0.20-win-x64.zip` |
+| 大小 | 40,300,285 B（旧 40,300,890 B） |
+| SHA-256 | `D7810817DA19F8AFA7CEA31B9538E7AAE301CA35EF350C3F657CF43D555C67B2` |
+
+GUI / cli 两个 exe 的源码自 LC-30 未变，直接复用 LC-30 的 release 产物；只有 daemon 是重编的。
 
 ---
 
