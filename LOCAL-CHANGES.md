@@ -457,6 +457,106 @@
 
 ---
 
+## LC-27 收尾六项：>64 KiB 单行 snippet 流式定位、orphan 清扫测试去墙钟、`content_skip=timeout` 运行时落库、release UIA 冒烟、待观项归档与重建（提交 `sampan: LC-27 — byte-offset snippet window on long single-line files, deterministic orphan sweep test, extraction timeout override`）
+
+**触发**：LC-26 遗留与新增六项——① `>64 KiB` 单行文件的 snippet 为 `None`；② `orphan_sweep_with_grace_keeps_young_files_and_managed_segments` 在并行满载下偶发失败（`deleted=1` vs 0）；③ `content_skip=timeout` 缺运行时落库证据；④ release `kensaku.exe` 的 UIA 窗口级冒烟；⑤ `.managed.json` 偶发丢条目与旧窗口 `w-3475824` 消失只归档不改代码；⑥ 文档三件套、重建 debug/release、全量 lib 与 smoke、列待推送范围（不 push）。
+
+### LC-27-1 `>64 KiB` 单行文件 snippet 为 `None`：按命中字节偏移流式定位，只读命中窗口
+
+- **复现与根因**：`content.rs::snippet_hit` 纯文本分支只读文件头 `SNIPPET_READ_LIMIT = 64 KiB`；夹具 `mz-超长单行.txt`（343,226 B 单行，`mz` 落在字节 171,601）命中在 64 KiB 之后，命中文本里找不到命中词 → `None`（LC-26 §LC-26-1「已知边界」）。
+- **改动（`src-tauri/src/indexer/content.rs`）**：
+  - 快路径不变：读头 64 KiB，`hit_from_text` 命中即返回。未命中且文件长于 64 KiB 时进入流式定位：`find_match_after(file, scan_end, from, query)` 从 `SNIPPET_READ_LIMIT - SNIPPET_SCAN_BACKOFF(64)` 起（回退 64 B，使跨 64 KiB 边界的多字节字符整字解码），以 `SNIPPET_SCAN_CHUNK = 32 KiB`、相邻块重叠 `query_overlap_bytes(query)`（取最长词，clamp 64 B..16 KiB）分段扫描，扫描上限 `SNIPPET_SCAN_LIMIT = 16 MiB`（`scan_end = min(len, from + 16 MiB)`，之外返回 `None`，不整文件读入）；命中后经 `DecodedChunk::raw_offset` 把解码偏移还原成文件绝对字节偏移。
+  - `decode_chunk_lossy(&[u8]) -> DecodedChunk { text, runs: Vec<(decoded_start, raw_start, len)>, consumed }`：合法 UTF-8 run 逐段记录映射，非法字节替换为 U+FFFD，块尾不完整序列不消耗（`consumed` 不落在字符中间，下一块连同后续字节重读）；`read_at` 读定长窗口。
+  - `snippet_hit_at_offset(file, len, pos, term_len, query)`：只读 `[pos - SNIPPET_WINDOW_MARGIN, pos + term_len + SNIPPET_WINDOW_MARGIN]`（`SNIPPET_WINDOW_MARGIN = 2048`，两端截到文件范围），窗口内 lossy 解码后重新找命中，`hit_from_text_at(text, pos, term, clipped)` 生成 snippet / span；`clipped = (窗口起点 > 0, 窗口终点 < 文件长 || 块尾有未消耗字节)`；定位用 `file_line_column(file, offset)` 以 64 KiB 块扫描前缀计 1-based 行与字符列（`\n` 换行，非 `0x80` 续字节计列），`page` / `marker` 置 `None`。
+  - `hit_from_text` 拆为 `hit_from_text`（签名不变）与 `hit_from_text_at(text, pos, term, clipped: (bool, bool))`。
+- **边界与权衡**：
+  - 调用方 `ContentMatch` 不带字节偏移，实际路径是「在文件中检索命中词」；扫描上限 16 MiB 意味着首个命中在 64 KiB + 16 MiB 之后的纯文本文件仍返回 `None`，查询路径不做整文件读入。
+  - `.md` / `.markdown` 分支仍走 `extract_text(path, SNIPPET_READ_LIMIT)`，未改。
+  - CSV / TSV 行级片段与提取缓存分支不变。
+- **单测（`indexer::content::tests`，4 条）**：
+  - `snippet_hit_finds_match_past_the_64kib_head_on_a_single_line`：70 KiB `a` + `needle` + `b`，断言 snippet、span、`line = 1`、`column = 70 × 1024 + 1`；
+  - `snippet_hit_streams_across_multibyte_utf8_boundaries_past_64kib`：`"中".repeat(22000)` + `needle`（64 KiB 边界与 2048 B 窗口边距都落在字符中间），断言 snippet 无 U+FFFD、列号正确；
+  - `snippet_hit_handles_crlf_and_a_term_straddling_the_64kib_edge`：`nee` 在 64 KiB 末尾、`dle` 在下一块；以及 `x`×70 KiB + `\r\nline2 needle more\r\n` + `y`×70 KiB，断言行 2 列 7 且 snippet 不含 `\r\n`；
+  - `snippet_hit_returns_none_when_the_term_is_absent_past_the_head`。
+  - 辅助：`write_temp_txt(tag, bytes)`、`marked(hit)`。
+- **实测**：夹具 `kensaku-notes\lc26-json-fixture`（未改动），重编 debug `kensaku-cli.exe` `search mz --json --limit 20` → 3 条 Both、5126 B、`ascii_only True`、5 项 CHECK 全 true（`logs2\lc27-fixture-verify-after.txt`、`lc27-fixture-mz.json`）；`mz-超长单行.txt` snippet 49 字（`...长长长长长长长长长长长长长 mz 中文内容测试数据长长长长长长长长长长长长长长中文内容...`）、`snippet_truncated True`、snippet 内 span 17..19、`location = {line: 1, column: 57202}`（= 171,601 / 3 + 1）；`mz-中文引号换行.txt` 48 字、`mz-weird.json` 89 字保持不变。
+
+### LC-27-2 `orphan_sweep_with_grace_keeps_young_files_and_managed_segments` 偶发失败：测试对「在飞 merge 输出」的模拟失真
+
+- **复现**：`kensaku-notes\run-lc27-orphan-loop.ps1`（20 次顺序 + 4 并发 × 5 轮，并行阶段另起 4 个 CPU 空转进程）。修复前顺序 20/20 通过、并行 **5/20 失败**，全部是 `content.rs` 的断言 `a registered segment file is not an orphan`（left 1, right 0）（`logs2\lc27-orphan-prefix-repro.txt`）。
+- **根因**：测试在 `index.commit()` 之后用 `Directory::atomic_write("2222…store")` 伪造「在飞 merge 的输出」并登记进 `.managed.json`。该文件不在 tantivy 的 `list_all_segment_metas` 中，而 commit 排队了一次异步 `writer.garbage_collect_files()`——tantivy 的 GC 取 `managed − list_files()`（段文件 + `meta.json`），晚到时把该伪造文件当垃圾删除（文件尚未落盘也照样记入 `deleted_files`），并从内存 managed 集与 `.managed.json` 移除条目。随后测试的 `sweep_orphan_segments()` 看到文件既非 live 也不在 managed → `deleted = 1`。顺序执行时 GC 线程通常先于 `atomic_write` 跑完，并发 + CPU 负载下 GC 晚到才命中窗口。生产路径的真实在飞 merge 输出被 `list_all_segment_metas` 追踪，GC 不会收——是测试模拟不忠实，不是 sweep 代码竞态。
+- **改动**：
+  - `content.rs`：`sweep_orphan_segments_older_than(min_age)` 委托给私有的 `sweep_orphan_segments_as_of(min_age, now: SystemTime)`——整次目录枚举共用同一个 `now`，龄限判定为 `now.duration_since(mtime).ok().is_some_and(|age| age >= min_age)`（未来 mtime 永不过龄）；公开方法传 `SystemTime::now()`，跳过条件（活段 / managed / 龄限）语义不变。
+  - 测试：不再读墙钟——固定 `t0 = UNIX_EPOCH + 1_700_000_000 s`，孤儿写盘后 `set_modified(t0)`；`now = t0 + 1 s`、`t0 + ORPHAN_SWEEP_MIN_AGE - 1 s`、`t0 - 60 s`（时钟漂移）均不删，`now = t0 + ORPHAN_SWEEP_MIN_AGE` 恰在边界删 2 个；伪造 managed 文件之前先 `writer().write().garbage_collect_files().wait()` 排空已排队的 GC（segment updater 串行执行任务，等新任务完成即等完旧的）；断言信息附 `managed={managed_now:?}`。
+- **复测**：修复后两轮 `run-lc27-orphan-loop.ps1` 各 `phase1_seq: 20 runs, failures=0` + `phase2_par: 20 runs (4 concurrent x 5 rounds) under 4 busy procs, failures=0`（`logs2\lc27-orphan-stability-run1.log`、`logs2\lc27-orphan-stability.log`）。
+
+### LC-27-3 `content_skip=timeout` 的运行时落库：测试用超时覆盖 `KENSAKU_EXTRACT_TIMEOUT_MS` + `slow.docx` 夹具
+
+- **为什么需要覆盖**：默认抽取超时 `extraction_timeout_for(file_size, is_ocr)` 为 15–120 s；要让一次抽取真的超时，需要体积 / 页数极大的夹具。PDF 有早停（800 页 / 字节 / `timeout × 0.75`），docx 没有自带时限（只有 2M 事件上限与文本上限），因此引入测试用环境变量覆盖：只在运行期读取，不写配置、不落盘、不进 `docs/AGENTS.md`（不属于用户配置；说明处为本台账与 `kensaku-notes\RESUME.md`）。
+- **改动（`src-tauri/src/indexer/extract/mod.rs`）**：`pub const EXTRACT_TIMEOUT_ENV: &str = "KENSAKU_EXTRACT_TIMEOUT_MS"`；`parse_timeout_override(Option<&str>) -> Option<Duration>`（`trim` 后按十进制 `u64` 毫秒解析，仅 `> 0` 生效；未设、`0`、负数、非数字、空串一律回落到计算值）；`extraction_timeout_override()` 读环境变量；`extract_document_tracked` 内 `let timeout = extraction_timeout_override().unwrap_or_else(|| extraction_timeout_for(file_size, is_ocr));`。常量文档注释标注 test-only。
+- **单测**：`extract::tests::timeout_override_accepts_only_positive_milliseconds`（`150` → 150 ms、`" 25 "` → 25 ms；`None` / `0` / `-5` / `abc` / `""` → `None`）。
+- **夹具**：`kensaku-notes\lc27-timeout-fixture`，生成器 `kensaku-notes\py\lc27_timeout_fixture.py setup|report|reset <root>`：`files\slow.docx` 717,834 B（280,000 段 `slow-doc-paragraph-000000…`，`word/document.xml` 约 17.6 MB，zip 后约 700 KB）；`data\config.json` 取自 `user-data\config.json` 模板，`watched_dirs = […\lc27-timeout-fixture\files]`、OCR / 语义关闭、`content_max_text_bytes = 4,000,000`。
+- **实测（重编 debug `kensaku-cli.exe`）**：
+  - 基线不设覆盖：`kensaku-cli index` 27 s，`extraction finished 1 file(s) in 4.5s (1 with text)`，`pending 0 retry 0 skip None`（`logs2\lc27-timeout-baseline.out`）——抽取能完成，只是超过 50 ms。
+  - `data` 重设后 `KENSAKU_EXTRACT_TIMEOUT_MS=50` 反复 `kensaku-cli index --timeout 300`：第 1 次 `pending 1 retry 1 skip None`，第 2 次 `pending 1 retry 2 skip None`，第 3 次 **`pending 0 retry 3 skip timeout`**；stdout 含 `[Kensaku] Text extraction timed out after 0s; leaving pending: …slow.docx`（毫秒覆盖下 `as_secs() = 0`）与前两次的 `1 file(s) left pending for retry (timeout or busy)`（`logs2\lc27-timeout-runs.txt`、`logs2\lc27-timeout-run{1..8}.out`）。
+  - 状态保持：随后两次不带覆盖的 crawl，`data\kensaku.log` 为 `metadata pass … 0 pending, 0 queued for extraction` / `extraction start — 0 file(s) queued`（时间戳 1797824768、1797824776）；`lc27_timeout_fixture.py report` → `slow.docx 717834 pending 0 retry 3 skip timeout`。不再无限 pending。
+- **已知边界（观测，未修）**：`kensaku-cli index` 在全新 `data` 目录上有时会在 crawl 注册前以 `files: 0` 提前退出（本轮 run 1/2/4 如此，未计入 retry），重跑即可——既有 CLI settle 检测行为，不是本轮改动引入。
+
+### LC-27-4 release `kensaku.exe` 的 UIA 窗口级冒烟（内嵌 dist 构建）
+
+- **两次 release 构建，如实记录**：
+  - `kensaku-notes\build-lc27.ps1 -Target release`（无 feature，与 LC-25/26 一致）：`cargo build --release` 17m19s，产物 41,617,920 B 12:19:38 `7E463A12…3678`（`logs2\build-release-lc27.log/.exit`）。启动后 WebView 报 `chrome-error://chromewebdata/`，document 为 `localhost`（`gui-test\snap-lc27-release-deverr.json`）——没有 `tauri/custom-protocol` 时 `tauri-build` 保留 `devUrl = http://localhost:1420`，而本机 TCP 1420 落在 WinNAT 排除端口段 1332–1431（`netsh interface ipv4 show excludedportrange protocol=tcp`；`winnat`、`hns` 运行中），本地服务无法绑定（`PermissionError WinError 10013`，`logs2\lc27-http-server.err.log`）。
+  - `kensaku-notes\build-release-lc27-embed.ps1`（新）：release 分支加 `--features tauri/custom-protocol`（先试 `--features custom-protocol` 报 `the package 'kensaku' does not contain this feature`，改用带 crate 前缀的写法），20m13s EXIT=0，产物 **42,420,736 B 12:45:22 `6D062F51…CE68`**（`logs2\build-release-lc27-embed.log/.exit`）——内嵌 `dist`（10:37 构建物，本轮无前端改动），不依赖 1420。**此内嵌版为 LC-27 交付的 release**；`7E463A…` 为 superseded。
+- **窗口级步骤**（全记录 `logs2\lc27-release-uia-smoke.txt`；数据目录 `kensaku-notes\lc27-gui-fixture\data`，pid 5396，窗口 `w-3408572`，document `http://tauri.localhost/`）：
+
+| 步骤 | 动作 | 结果 | 证据（`kensaku-notes\gui-test\`） |
+| --- | --- | --- | --- |
+| 启动 | `Start-Process release\kensaku.exe`（`KENSAKU_DATA_DIR` 指向夹具） | 窗口 `Kensaku`，首页「最近 3 项」（含 `mz-超长单行.txt`），底栏 4 个文件 / 2 个问题 | `snap-lc27-release-start.json`、`shot-lc27-release-home.png` |
+| 聚焦搜索 | `agent-desktop set-value '@sid:eN' 'mz'` | `delivered_verified`，`3 条结果`；`mz-超长单行.txt` 卡片 snippet 含 `…长长长长长长长长长长长长长 mz 中文内容测试数据长长长长…`（LC-27-1 在 GUI 层的佐证） | `snap-lc27-release-search.json`、`shot-lc27-release-selected.png` |
+| 预览打开 / Esc 关闭 | 点击结果卡（选中）→ `SendKeys ^y` → `SendKeys {ESC}` | 出现 `window [预览]`（`button [打开]` focused / `button [关闭]`）；Esc 后 `window [预览] count=0`，回到 `3 条结果` + 搜索框 `mz` | `snap-lc27-release-ctx.json`、`shot-lc27-release-preview.png`、`snap-lc27-release-preview-closed.json` |
+| 设置 Stepper 保存 | 设置页 → 通用 tab → 滚动（`SendKeys {PGDN}`×3）→ `mouse-click --xy "1691,854" --headed` 点「名字检索线程数」的「增加」→ `click '@sid:e28'`（保存） | 值 `4` → `5`（`statictext [5]`、`增加` focused、`保存` 变可用）；保存后 `data\config.json` 的 `name_search_threads` = **5**（写入 12:55:54，`max_results` 仍 50） | `snap-lc27-release-settings-scrolled.json`、`snap-lc27-release-settings-stepped.json`、`shot-lc27-release-settings-saved.png` |
+| 收尾 | `close-app kensaku.exe` 超时（「关闭后继续运行」开启，进程留托盘）→ `Stop-Process -Id 5396 -Force` | 无 kensaku 进程与窗口；`data\config.json` 由 `config.orig.json` 还原（`name_search_threads = 4`） | `logs2\lc27-release-uia-smoke.txt` |
+
+- **UIA 取证要点**：snapshot 需 `--max-depth 30`（默认 10 截断到 e3）；`click` / `scroll` / `scroll-to` 对同名「增加 / 减少」报 `AMBIGUOUS_TARGET`；`mouse-wheel --headed` 返回 ok 但设置页未滚动；`SendKeys {PGDN}` 有效；`click` 对唯一名「保存」可用；`set-value` 对 React 搜索框有效；两个 Stepper 在「通用」tab 下方（不在「搜索」tab）。
+- **结论**：release（内嵌版 `6D062F51…`）在启动 / 搜索 / 预览 Esc / 设置 Stepper 保存四项上与 debug 行为一致，PASS。存档截图 `gui-test\shot-lc27-release-settings-saved.png`（设置项）与 `gui-test\shot-lc27-release-preview.png`（主图）。
+
+### LC-27-5 两项待观（不改代码）：`.managed.json` 偶发丢条目、旧窗口 `w-3475824` 消失
+
+| 项 | 状态 | 依据 | 下次排查的日志 / 探针 |
+| --- | --- | --- | --- |
+| `.managed.json` 偶发丢条目（段文件不在 managed 却在盘上） | **已缓解 / 待观** | 运行时清扫按「活段 + managed + 龄限」三重条件兜底，LC-24-C 起常驻采样 `orphanIds=0`、索引体积稳定（TRACE §16；`logs2\lc24d-growth.txt`）；本轮不改代码，生产路径未动 | ① 数据目录 `kensaku.log`：`index gc at open: managed deleted N, failed N; orphan segments deleted N, failed N`（打开时）、`index gc at commit: swept N orphan segment file(s), N failed`（每次 commit 后）、`scan: index gc — deleted N dead segment file(s), N still mapped; swept N orphan file(s), N failed`（crawl 结束）；② 只读采样 `kensaku-notes\watch-index-growth.ps1 -Samples 20 -IntervalSeconds 30`（采 user-data 的 GB / 段数 / live / managed / orphanIds / orphanMB → `logs2\lc24d-growth.txt`）；③ 段级拆解 `kensaku-notes\run-index-stats.ps1`（`--example index_stats` → `logs2\index-stats.log`）；④ 复现探针 `kensaku-notes\probe\gc_probe.rs`、`mmap_probe.rs`（`remove_file` 对仍被 mmap 的文件返回 Ok，见 TRACE §16 根因 2） |
+| 旧窗口 `w-3475824` 消失 | **待观** | 原因未定论；窗口 id 每次启动都变，旧 id 不可作为观测对象；数据目录下写 `window.request` = `show` 可唤回 | ① 数据目录 `window.request`（`src-tauri/src/lib.rs::window_request_path`，`KensakuConfig::config_dir().join("window.request")`）；② 同一数据目录 `kensaku.log` 的启动与窗口生命周期行；③ 复现时先 `agent-desktop list-windows --app kensaku` 取本次窗口 id，不沿用旧 id（`RESUME.md`「GUI 取证要点」） |
+
+### LC-27-6 收尾核对
+
+| 项 | 结果 |
+| --- | --- |
+| 全量 lib（默认 feature） | **649 passed / 0 failed / 14 ignored**，EXIT=0，1m12s（`logs2\full-test-lc27.log`、`full-test-lc27.exit`；LC-26 基线 644，+5 = 4 条 snippet + 1 条 timeout override） |
+| 定向 | 8/8 passed，EXIT=0（`logs2\lc27-focused.log`：`orphan_sweep_with_grace_keeps_young_files_and_managed_segments` 1 条 + `snippet_hit_*` 6 条 + `timeout_override_accepts_only_positive_milliseconds` 1 条） |
+| orphan 稳定性 | 两轮 `run-lc27-orphan-loop.ps1`：顺序 20/20、4 并发 × 5 轮（另起 4 个 CPU 空转进程）20/20，failures=0（`logs2\lc27-orphan-stability-run1.log`、`lc27-orphan-stability.log`） |
+| 夹具 snippet | `mz-超长单行.txt` 343,226 B 单行、`mz` 字节 171,601：snippet 49 字、`snippet_truncated True`、span 17..19、`location {line: 1, column: 57202}`；3 条 Both、5126 B、ascii_only、5 项 CHECK 全 true（`logs2\lc27-fixture-verify-after.txt`、`lc27-fixture-mz.json`） |
+| timeout 落库 | `KENSAKU_EXTRACT_TIMEOUT_MS=50` 三次 crawl：retry 1 → retry 2 → **retry 3 `pending 0 retry 3 skip timeout`**；随后两次 crawl `0 queued for extraction`；`report` = `slow.docx 717834 0 3 timeout`（`logs2\lc27-timeout-runs.txt`、`lc27-timeout-run{1..8}.out`） |
+| smoke | **18 passed / 0 failed**（`logs2\smoke-lc27.txt`） |
+| debug 重编 | `kensaku.exe` 57,417,216 B 11:59:36 `0E33CBE56407756472F853C1380D68EE4E08E47A9C43389CB75E410DC7466D91`；`kensaku-cli.exe` 67,103,744 B 12:01:35 `C6DA29AF54FBF97851B5FEDF5F28DAEF2E0686647709142B3E3BCCCEC038F12F`；`kensaku-daemon.exe` 66,601,984 B 12:01:42 `9CC4AC748C2DDB0E116A7018D49256BEBEBC1CE0A457AFC9CF1D474F85E6D683`（`logs2\build-debug-lc27.exit` GUI=0 CLI=0 5m37s） |
+| release 重编（交付） | `kensaku.exe` 42,420,736 B 12:45:22 `6D062F517850558B97B8CFFAC71D3AA00E29619785D67A6F413D71C007F0CE68`（`logs2\build-release-lc27-embed.exit` EXIT=0 20m13s，`--features tauri/custom-protocol`，内嵌 dist）；在此之前无 feature 的 `7E463A1264E625E48FFC2B85BDB86E2FED0DF9BD58EE628BA9736A1825013678`（41,617,920 B 12:19:38，`logs2\build-release-lc27.exit` EXIT=0 17m19s）为 superseded |
+| release UIA 冒烟 | PASS（见 §LC-27-4） |
+| 注册表 | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 12 个值，无 kensaku 项 |
+| 进程 / 端口 | 无 kensaku 进程；无 `python -m http.server`，1420 无监听 |
+| 夹具 | `lc27-gui-fixture\data\config.json` 已还原（`name_search_threads 4`）；`lc27-timeout-fixture` 终态 `pending 0 retry 3 skip timeout`；`lc26-json-fixture` 未改动 |
+
+### 回滚
+
+- 代码与台账各一个提交：`git revert <LC-27 代码提交>`（只含 `src-tauri/src/indexer/content.rs`、`src-tauri/src/indexer/extract/mod.rs`）；台账提交（`docs: LC-27 ledger entry`，只含 `LOCAL-CHANGES.md`）单独 revert。两个提交互不依赖。
+- 数据层无需回滚：`KENSAKU_EXTRACT_TIMEOUT_MS` 仅运行期读取（不写配置、不落盘），旧代码不识别该环境变量；snippet 改动只影响查询期返回（不重写索引）；`sweep_orphan_segments_as_of` 为内部签名，公开方法 `sweep_orphan_segments_older_than` 行为不变。
+- 夹具：`lc27-gui-fixture\data\config.json` 已还原；`lc27-timeout-fixture` 为一次性夹具（`py\lc27_timeout_fixture.py reset <root>` 可重新生成）。
+- 二进制：本轮 debug/release 均为重编产物，回滚 = 重编到 revert 后的 HEAD（`build-lc27.ps1 -Target debug`；release 若要内嵌 dist 用 `build-release-lc27-embed.ps1 -Target release`）。
+
+### 重放顺序（补充）
+
+`… → 13ffbbb (LC-25 台账) → 2dae3e9 (LC-26 代码) → 7ccfe12 (LC-26 台账) → <LC-27 代码提交> → LC-27 台账提交（`docs: LC-27 ledger entry`）`
+
+---
+
 ## 不做的事（明确记录，避免以后重复讨论）
 
 | 方案 | 为什么不做 |
