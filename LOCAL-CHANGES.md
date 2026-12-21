@@ -553,7 +553,98 @@
 
 ### 重放顺序（补充）
 
-`… → 13ffbbb (LC-25 台账) → 2dae3e9 (LC-26 代码) → 7ccfe12 (LC-26 台账) → <LC-27 代码提交> → LC-27 台账提交（`docs: LC-27 ledger entry`）`
+`… → 13ffbbb (LC-25 台账) → 2dae3e9 (LC-26 代码) → 7ccfe12 (LC-26 台账) → <LC-27 代码提交> → LC-27 台账提交（`docs: LC-27 ledger entry`）→ <LC-28 代码提交> → LC-28 台账提交（`docs: LC-28 ledger entry`）`
+
+---
+
+## LC-28 产品化六项：数据目录落正式位、release 分发目录、冷查询归因与优化、Markdown 摘要窗口、使用说明、重建与收尾（提交 `<LC-28 代码提交>`）
+
+### LC-28-1 数据目录产品化与真实数据迁移
+
+- **`KensakuConfig::config_dir()` 解析顺序**（`src-tauri/src/config.rs:622`）：① 环境变量 `KENSAKU_DATA_DIR` 非空、非全空白 → 原样返回（不做存在性与空间检查）；② 便携：`<exe 同目录>\portable` 或 `kensaku.portable` 文件存在 → `<exe 目录>\data`；③ 平台默认 `%APPDATA%\kensaku`（`dirs::config_dir()`）；④ **仅当解析出的目录尚不存在**（全新安装）才做空间判断：系统卷剩余 < `MIN_SYSTEM_FREE_BYTES`（10 GiB）且另有卷剩余 ≥ 10 GiB → `<该卷>\KensakuData`，并 `say!` 一行 `[Kensaku] system drive is short on space; placing data in … instead of …`；否则仍用 `%APPDATA%\kensaku`。已存在目录**永不自动迁移**；剩余 < `TIGHT_DATA_DRIVE_BYTES`（2 GiB）只告警（`warn_if_data_drive_is_tight`）。**结论：本机正式默认位置即 `C:\Users\public\AppData\Roaming\kensaku`，不需要设 `KENSAKU_DATA_DIR`。**
+- **迁移**（先确认无 kensaku 进程）：
+  `robocopy "E:\My_New\Sampan-Pro\kensaku-notes\user-data" "C:\Users\public\AppData\Roaming\kensaku" /E /COPY:DAT /DCOPY:DAT /IS`
+  14 s，833 个文件 / 2,674,556,785 B（`logs2\lc28-migrate-robocopy.log`）；`Get-FileHash` 逐文件 SHA-256 比对 **833/833 一致、0 mismatch、0 extra**（67 s）。关键文件新旧一致：`config.json` `08B3B0D3…`、`metadata.db` `B715BC4E…`、`name-only-state` `67F94AEE…`、`crawl-last.json` `4D0760D4…`、`index\meta.json` `1F097C8A…`、`index\.managed.json` `67963E2C…`。旧目录 `kensaku-notes\user-data` **原样未动**。
+- **迁移后校验**（不设 `KENSAKU_DATA_DIR`，debug CLI `state --json`，7.77 s，`logs2\lc28-state-default.json`）：`files=23490 content_docs=20727 dirs=1374 health=ok index_bytes=2668240739 tantivy_bytes=2660155235 metadata_bytes=8085504 semantic_units=0 model_name=none roots=["E:\\考研","D:\\Book","D:\\Magzine"]`；`config.json`：`watched_dirs=E:\study / D:\library / D:\magazines`、`language=zh`、`theme=light`、`app_mode=app`、`close_to_background=true`、`name_search_threads=4`、`han_variants_enabled=true`、`pinyin_search_enabled=true`、`ocr_enabled=false`、`semantic_enabled=false`、`auto_update=false`、`config_version=9`、`max_results=50`。索引与配置全部保留，无需重建。
+- **回滚**：① 数据层：`%APPDATA%\kensaku` 是纯副本——改名/删除即可，旧 `user-data` 一直在原位，可直接 `KENSAKU_DATA_DIR=E:\My_New\Sampan-Pro\kensaku-notes\user-data` 或 `robocopy` 反向拷回；② 本轮运行期间（含另一会话 16:13–17:19 的守护进程补扫）对正式目录的写入只有 crawl/索引增量（新增 58 文件、43 有正文），不影响旧目录。
+- 说明：GUI 首次向导**不含**数据目录选择（`docs/使用说明.md` §1.3、§9-9 已写明）——改目录的受支持方式只有便携标记或 `KENSAKU_DATA_DIR`。
+
+### LC-28-2 正式发布分发目录与 zip
+
+- 目录 `E:\My_New\Sampan-Pro\kensaku-build\release-dist\kensaku\`：
+
+| 文件 | 大小（B） | SHA-256 |
+| --- | --- | --- |
+| `kensaku.exe`（release，内嵌 dist，`--features tauri/custom-protocol`） | 42,476,032 | `74B49E59C12FA5A787F03F55233AAA2691814A84D60854FFDFFA315B243904A4` |
+| `kensaku-cli.exe`（release） | 32,932,864 | `2CC0F2297C3438E43101D49F18652F938B90F26D63574A75B4FAEF53C0547F86` |
+| `kensaku-daemon.exe`（release） | 28,893,696 | `9FC8CA75CF8599F6F29BDBB5C418C2F0B7507A06D02161E2478F7FACDC209D82` |
+| `vcruntime140.dll`（14.44.35230.0，x64，app-local） | 124,352 | `EAD410181A785BC821D6C119C0EB2E15300FA150BC721984523C5177785C969A` |
+| `README.txt` | 3,459 | `0025EEFC1C42C3D6BA97BC5FEF8A5388021EBAB4CA756950B39CBE94D536FE95` |
+| `SHA256SUMS.txt` | 410 | `F3E80F0BF75E3B90B3E83881908B2C329A4D5EF7368724DC9A3C7C2E16505885` |
+
+  注意：LC-27 的 release `kensaku.exe` `6D062F51…CE68`（42,420,736 B）已被本轮重建（含 Markdown 摘要窗口、元数据快照/Trie、daemon 修复）取代；`vcruntime140.dll` 是新增的（见下）。
+- **zip**：`E:\My_New\Sampan-Pro\kensaku-build\release-dist\kensaku-1.0.20-win-x64.zip`，40,256,330 B，SHA-256 `F96F5A44A4C07893770F97119845D14C7CBCF3E794A1A4EC3685D7AFB4C4234D`（顶层为 `kensaku\` 目录；解压后按 `SHA256SUMS.txt` 逐文件核对通过）。
+- **依赖结论（dumpbin /dependents 实测）**：`kensaku.exe` 只导入 `api-ms-win-crt-*`（Win10/11 自带 UCRT）+ 系统 DLL，**不依赖** `VCRUNTIME140.dll`/`MSVCP140.dll`；**`kensaku-cli.exe` 与 `kensaku-daemon.exe` 导入 `VCRUNTIME140.dll`**（非静态 CRT）。因此分发目录随附工具链同版本 `vcruntime140.dll`（app-local，免安装），`README.txt` 与 `docs/使用说明.md` §1.2 已按文件分别写明；被删/被隔离时安装 VC++ 2015–2022 Redistributable (x64)（`https://aka.ms/vs/17/release/vc_redist.x64.exe`）。WebView2：Win11 自带、Win10 随 Edge，缺时装 Evergreen Runtime（`https://developer.microsoft.com/microsoft-edge/webview2/`）。
+- **全新目录冒烟**（`kensaku-notes\lc28-dist-smoke.ps1`，解压到 `kensaku-build\release-dist-test\kensaku`，`PATH=C:\Windows\System32`，清除 `KENSAKU_*` 环境变量；`logs2\lc28-dist-smoke.txt`）：
+
+| 步骤 | 结果 |
+| --- | --- |
+| `kensaku-cli.exe --help` | exit 0，501 ms（冷 exe），516 B，USAGE 正常 |
+| `kensaku-cli.exe state --json` | exit 0，275 ms；`files=23545 content_docs=20767 dirs=1377 health=ok`，`roots=["E:\\考研","D:\\Book","D:\\Magzine"]`；python `json.load` 通过 |
+| `kensaku-cli.exe search 报告 --json --limit 10` | exit 0，364 ms；`total=81 returned=10`、`ascii_only=True`、top `报告称中国竞争力整体略强于印度 与日本相差远.md`、snippet 52 字；python `json.load` 通过 |
+| `kensaku-cli.exe search 报告 --limit 10`（文本） | exit 0，328 ms，6 行以上制表输出，首条同上 |
+| GUI `kensaku.exe` | 进程 13628，窗口 `Kensaku`（hwnd 3410066），responding=True，WS ≈ 59 MB；`kensaku.log` 出现 `scan: walk …`；`Stop-Process` 后无残留进程；随后 `state --json` 仍 `health=ok` |
+
+### LC-28-3 冷查询 2.8–3.0 s 归因与优化（release CLI 单次 < 1 s 达成）
+
+- **基线**：debug CLI `search 报告` 单次 2.8–3.0 s（三次一致，用户实机）；release 未优化：wall 1036 / 978 / 888 ms（in-process 951 / 898 / 806 ms；`logs2\lc28-cold-query-release-v2.txt`）。细分后定位到两处元数据全量重建：`metadata.db (load)` 328–491 ms（`db.load_all()` + arena/path_index，`PathIndex` 从容量 16 起 12 次 grow，每次对存量条目重建路径）与 `q: parse + entries` 261–385 ms（`entries_snapshot()` 每进程首次 materialize 24 864 条 + **无条件** `get_directory_trie()` 建整库目录树）。Tantivy 打开仅 23–53 ms，查询/摘要合计 120–230 ms，SQLite 打开（DDL/PRAGMA）< 100 ms。
+- **改动**：
+  1. `indexer/metadata.rs::load_from_db`：pass3 之前 `PathIndex::with_capacity(len*2).max(16)` 预留（免 grow）；收尾把刚从 DB 读出的 `entries` 归一 name（`path.file_name()` else 全路径，与 `materialize` 同义）后写入 `cached_entries = Some((generation, Arc::new(snapshot)))`，首查不再 materialize。`clear()` 仍清空（既有测试 `clear_drops_the_cached_entry_snapshot` 通过）；新增单测 `seeded_snapshot_matches_the_materialized_arena`（`with_db` 重开库后快照与 `materialize(i)` 逐字段逐一相等，含嵌套目录）。
+  2. `search/mod.rs::search_response_with_snippets`：`needs_trie = query_needs_trie(effective_query)` 提前，仅 `needs_trie` 为真才 `get_directory_trie()`；`parse_query(…, trie.as_deref(), …)`；scope 解析块改为 `trie.as_deref().filter(|_| !parsed.scopes.is_empty())`（scope 只由 trie 产生）。
+  3. `daemon.rs::request`：**Windows 命名管道不支持 I/O 超时**（`interprocess::local_socket` 的 `set_recv_timeout` 返回 `Unsupported`），旧代码 `?` 直接失败 → Windows 上客户端每次在发请求前就放弃，守护进程路径**从未生效**（一切静默回退本地打开）。改为 `let _ = stream.set_recv_timeout(...)`（超时仅作提示，Unix 仍生效）。
+  4. `cli.rs`：`run_search` / `run_state` 在 `open_index()` 之前先试 `daemon::request("search" / "index_state", …)`，成功则直接进入抽出的 `emit_search_response` / `emit_state`（不再白开本地索引），失败回落原有本地只读路径；`KENSAKU_NO_DAEMON` 语义由 `daemon::request` 内部处理。新增 `KENSAKU_CLI_TIMING` 门控的 `PhaseTimer`（`agent/mod.rs`，pub(crate)；`[timing] <label> <ms>` 打到 stderr，stdout 不受影响），埋点：`HeadlessIndex::open_at`（read config / apply config / metadata.db sqlite / metadata.db load / model registry / semantic units / tantivy index）、`search_response_with_snippets`（parse + entries / name tier / bm25 / semantic+fuse+sort / snippets）、`cli.rs`（parse args / daemon probe / daemon search|state / open index total / query+snippets / render json / write stdout / total）。
+- **优化后实测**（release CLI，`%APPDATA%\kensaku`，`KENSAKU_NO_DAEMON=1`；`logs2\lc28-cold-query-release-final.txt`，23 545 文件）：wall **800 / 618 / 652 ms**（中位 652；in-process total 687.4 / 533.4 / 538.1 ms）。分段（#2 那次）：parse args 0.1、daemon probe 18.9、read config 1.7、apply config 20.3、metadata.db (sqlite) 95.7、**metadata.db (load) 166.4**、model registry 12.3、semantic units 13.1、tantivy 23.4、**open index (total) 370.6**、q: parse + entries **22.6**、name tier 24.4、bm25 30.6、semantic+fuse+sort 10.2、snippets 16.6、**query + snippets 122.8**、render json 9.3、write stdout 5.7 ms；`--help` 进程启动基线 704（链接后首次）/ 67 / 69 ms。与优化前对比：`metadata.db (load)` 328–491 → 166–231 ms；`q: parse + entries` 261–385 → 22.6–31.2 ms；`open index (total)` 440–620 → 351–413 ms；`query + snippets` 510–550 → 123–233 ms。Python `json.load` 通过：`total=81 returned=10 ascii_only=True top=报告称中国竞争力整体略强于印度 与日本相差远.md snippet_len=52`。
+- **有守护进程（已运行的 `kensaku-daemon.exe` 空闲，23545 文件；`logs2\lc28-cold-query-daemon-final.txt`）**：`search 报告 --json --limit 10` wall 1415 / **329 / 330 ms**（`daemon search` 1191.5 首查（守护进程补扫后 entries 快照失效）/ 138.7 / 161.4 ms，render 14–17 ms，write 18–23 ms，**无 `open index` 段**）；`state --json` wall 227 / **196 / 193 ms**（`daemon state` 83.1 / 71.0 / 39.9 ms）。修复前同一守护进程下探测恒失败（`daemon probe` 12–32 ms 即回落本地打开，`logs2\lc28-cold-query-daemon-idle.txt` 即此现象）。
+- 诊断脚本：`kensaku-notes\lc28-cold-query.ps1`、`py\lc28_sqlite_probe.py`（证实 open_at 的 DDL/PRAGMA/ALTER 合计 < 20 ms，`SELECT … FROM nodes` 24 864 行 fetchall 163.6 ms）。
+- 结论：release CLI 单次冷查询 **< 1 s 达成**（最坏 800 ms、中位 652 ms）；剩余成本为新进程加载元数据（166–231 ms）+ 打开 Tantivy（23–53 ms）+ 查询/摘要（123–233 ms）；再降一个数量级需常驻 daemon（≈0.33 s 墙钟）。
+
+### LC-28-4 `.md` / `.markdown` 摘要复用 64 KiB 后字节偏移窗口
+
+- **改动**（`src-tauri/src/indexer/content.rs`）：LC-27-1 的 `snippet_hit_at_offset` / `snippet_hit_past_head` 增加 `markdown: bool` 参数，`.md` / `.markdown` 的 `ContentMatch` 分支不再走 `extract_text(path, SNIPPET_READ_LIMIT)` 的 64 KiB 头窗，而是与纯文本共用「流式扫描到命中字节偏移 → 只读命中前后各 2 KiB → `hit_from_text_at`」窗口，再经既有 `markdown_plain_text` 清理（去链接 URL、去代码围栏标记）；位置仍按原始文件字节偏移换算 1-based 行/列。
+- **单测**（`indexer::content::tests`，新增 3 条 + helper `write_temp_md`）：`snippet_hit_finds_markdown_match_past_the_64kib_head`（>64 KiB 的 Markdown，命中在头窗之外且同行带链接目标：窗口找到命中、清理掉链接 URL、两侧裁剪带 `...`）、`snippet_hit_handles_markdown_crlf_and_chinese_past_64kib`（CRLF + 中文、命中在 64 KiB 之后的后续行：CRLF 被压平、行列按原始文件计、无 U+FFFD）、`snippet_hit_returns_none_for_a_markdown_term_absent_past_the_head`；连同既有 `markdown_snippets_share_indexed_text_cleanup`（摘要与索引文本清理一致）定向 9/9 + 1/1 通过（`logs2\lc28-focused.log`，EXIT=0；首跑时 `snippet_hit_finds_markdown_match_past_the_64kib_head` 因夹具在命中后只写一行、窗口到文件尾无尾省略号而断言失败，已在命中行后补 40 行 filler 修正夹具）。
+- **夹具**（`kensaku-notes\lc28-md-fixture`，生成/校验脚本 `py\lc28_md_fixture.py build|verify <cli> <out.json>`；`md-past-64k.md` 75,027 B 命中在第 887 行 52 列、`md-crlf-cn.markdown` 72,744 B CRLF 中文命中在第 1025 行 7 列、`md-head.md` 79 B、`md-term-in-head-only.md` 72,922 B、`md-absent.md` 72,900 B）：
+  - before（LC-27 debug CLI，无本改动，`logs2\lc28-md-fixture-before-debug.json`）：两个 64 KiB 后的命中**无 snippet / 无 location**（FAIL），头部命中 PASS；
+  - after（本轮 release CLI，`logs2\lc28-md-fixture-after-release.json`）：**17/17 CHECK true，RESULT PASS**——`md-past-64k` snippet `...## 结论 正文 参考链接 里出现 zqxmd 一词。 这是一段用于填充的中文正文，用来把命中推到...`、location `{line: 887, column: 52}`、无链接 URL / 无围栏 / 无裸换行 / truncated；`md-crlf-cn.markdown` snippet `...推到 64 KiB 之后。  第二段中文 zqxmd 内容  结尾`、location `{line: 1025, column: 7}`、无 U+FFFD；头部两个文件保持有 snippet。
+
+### LC-28-5 用户文档 `docs/使用说明.md`
+
+- 新增 `docs/使用说明.md`（32,819 B，新文件而非改上游文档）：§1 安装（§1.1 分发目录、§1.2 运行依赖 WebView2 / `vcruntime140.dll`、§1.3 数据目录正式默认位置与迁移/回滚）→ §2 首次启动向导 → §3 搜索语法（基本用法 / 过滤语法 / 自然语言与别名 / 命令与范围 / 快捷键）→ §4 简繁互查与拼音 → §5 排除目录与默认不索引 → §6 性能与内存（体量 / 后台索引节奏 / 内存 / §6.4 CLI 冷查询与 daemon，含真实 `[timing]` 示例和 Windows 管道超时修复说明 / 磁盘空间）→ §7 设置页说明 → §8 自动更新、OCR 与语义模型（含智能体接入）→ §9 已知限制 → §10 实测记录（目录与数据 / 子目录 / 冷查询）→ §11 版本号与 tag 建议。三语界面文案未改（本轮无前端源码改动，dist 沿用 LC-27 的 10:37 构建物）。
+- 文中数值均来自本轮实测或源码核对：解码预算默认 512 MiB 取 `src-tauri/src/util/budget.rs` 的 `DEFAULT_DECODE_BUDGET_BYTES = 512 * 1024 * 1024`；**发现 `docs/CONFIG.md` 里写的 768 MiB 是上游过时值**，本轮不改上游文档，使用说明按源码值写并在 §10/本节记录差异。
+- 版本号与 tag 建议（§11）：不改版本号（crate / tauri.conf 1.0.20、`cli/Cargo.toml` 1.0.5、identifier `com.gochi.kensaku`，仓库无 tag）；在本轮台账提交上打本地 annotated tag `sampan-v1.0.20-r28`（不 push）；下次对外发版再升 1.0.21 / 1.0.6 并用 `v1.0.21`。
+
+### LC-28-6 收尾核对
+
+| 项 | 结果 |
+| --- | --- |
+| 全量 lib（默认 feature，最终 HEAD） | **653 passed / 0 failed / 14 ignored**（合计 667），EXIT=0，2m29s（`logs2\full-test-lc28.log`、`full-test-lc28.exit`；LC-27 基线 649，+4 = 3 条 Markdown snippet + 1 条 `seeded_snapshot_matches_the_materialized_arena`） |
+| 定向测试 | Markdown snippet 9/9 + `markdown_snippets_share_indexed_text_cleanup` 1/1（`logs2\lc28-focused.log` 首跑，后两次运行覆盖了同一日志文件）；metadata 快照 3/3：`seeded_snapshot_matches_the_materialized_arena`、`clear_drops_the_cached_entry_snapshot`、`cached_entries_follow_the_store_generation`（当前 `logs2\lc28-focused.log` 即此 3 条，EXIT=0，4m14s） |
+| smoke | **18 passed / 0 failed**，EXIT=0，18 s（`logs2\smoke-lc28.log`、`smoke-lc28.exit`；debug 二进制，隔离 `smoke\data`；realtime 阶段 CLI→daemon 现真正走管道转发） |
+| debug 重编 | `kensaku.exe`、`kensaku-cli.exe`、`kensaku-daemon.exe`（`logs2\build-debug-lc28.exit` GUI=0 CLI=0 6m58s；`kensaku-build\target-msvc\debug\`，表见 `logs2\lc28-binaries.txt`） |
+| release 重编 | CLI/daemon：`logs2\build-cli-release-lc28.exit` EXIT=0 33m53s（JOBS=4，含全部本轮改动）；GUI 内嵌 dist：`logs2\build-release-lc28-embed.exit` EXIT=0 17m41s（`--features tauri/custom-protocol`）——产物见 §LC-28-2 与 `logs2\lc28-binaries.txt` |
+| 分发目录 / zip | 见 §LC-28-2；全新目录（PATH 仅 System32）冒烟全过，`logs2\lc28-dist-smoke.txt` |
+| 数据目录 | `%APPDATA%\kensaku` 运行正常；收尾时无 kensaku 进程、无守护进程残留文件 |
+| 夹具 | `lc28-md-fixture\data` 为本轮一次性夹具；`lc27-*`、`smoke\data` 未改动语义 |
+
+### 回滚
+
+- 代码与台账各一个提交：`git revert <LC-28 代码提交>`（只含 `src-tauri/src/agent/mod.rs`、`cli.rs`、`daemon.rs`、`indexer/content.rs`、`indexer/metadata.rs`、`search/mod.rs`）；台账提交（`docs: LC-28 ledger entry`，只含 `docs/使用说明.md`、`LOCAL-CHANGES.md`）单独 revert。两个提交互不依赖。
+- 数据层：查询期改动（Markdown 摘要、条目快照预填、Trie 懒构建、CLI 计时/转发、管道超时）**不重写索引**，revert 后旧二进制可直接读同一份数据目录；`cached_entries` 预填与 `clear()` 失效语义由单测覆盖。运行时行为变化仅两点：① CLI `search`/`state` 在守护进程运行时改为转发给它（不再本地只读打开；`KENSAKU_NO_DAEMON=1` 可关）；② `daemon.rs` 的管道超时在 Windows 不再报 `Unsupported`，CLI/MCP/agent 的守护进程探测开始生效。`config_dir()` 本轮**未改**（无需数据回滚）；要撤销数据迁移见 §LC-28-1 回滚。
+- 二进制：回滚 = revert 后重编（`build-lc28.ps1 -Target debug`；release 用 `build-cli-release-lc28.ps1` 与 `build-release-lc28-embed.ps1 -Target release`），或直接用 LC-27 的 `6D062F51…CE68`（GUI）与 LC-27 的 cli/daemon。
+- 分发 zip：`kensaku-build\release-dist\` 整目录可删，重新构建即可重生。
+
+### 重放顺序（补充）
+
+`… → 95d1389 (LC-27 台账) → <LC-28 代码提交> → LC-28 台账提交（`docs: LC-28 ledger entry`）`；本轮提交**未 push**。
 
 ---
 
