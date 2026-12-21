@@ -705,6 +705,65 @@
 
 ---
 
+## LC-32 守护进程协议级单测：把 `handle_client` 里的分派逻辑拆成可测的 `dispatch()`（提交 `<LC-32 代码提交>`）
+
+LC-31 跑出的事实是：cli / daemon 两个 crate **一条单测都没有**（`running 0 tests`），而 daemon 恰恰是风险最高的部分——它独占索引写权、管 token、管 IPC 协议、管 agent 作用域。守护进程的行为此前只靠实机验证兜着，任何一次改动都要人工重放，无法回归。
+
+### 做法
+
+把 `cli/src/bin/kensaku-daemon.rs` 里 `handle_client` 的请求处理抽成一个纯函数：
+
+```rust
+enum Dispatched { Reply(serde_json::Value), Shutdown }
+fn dispatch(line: &str, token: &str, manager: &IndexerManager) -> Option<Dispatched>
+```
+
+- 空行返回 `None`（不回包）。
+- `shutdown` 不再在函数内部 `process::exit`，而是上抛 `Dispatched::Shutdown`，由 `handle_client` 执行 `cleanup_paths()` + `exit(0)`——这样测试进程不会被杀掉。
+- `save_config` 的解析失败分支由 `continue` 改为 `return Some(Reply(...))`，与其它错误路径同形。
+
+测试放在同文件尾部 `#[cfg(test)] mod tests`，用 `IndexerManager::new_readonly` 构造（避免 tantivy 写锁），`KENSAKU_DATA_DIR` 通过 `OnceLock` 只设一次指向临时目录（`cli` crate 是 `edition = "2024"`，`std::env::set_var` 需要 `unsafe` 块）。
+
+### 11 条用例覆盖的协议面
+
+| 用例 | 断言 |
+| --- | --- |
+| `blank_lines_produce_no_reply` | 空行 → `None` |
+| `malformed_json_is_a_parse_error` | 非法 JSON → `-32700` |
+| `missing_or_wrong_token_is_rejected` | 缺 token / 错 token → `-32001` |
+| `version_mismatch_is_reported_separately_from_a_bad_token` | 协议版本不符 → `-32002`（与 token 错区分开） |
+| `ping_replies_with_the_protocol_version` | `ping` 回 `protocol_version` |
+| `unknown_methods_are_reported` | 未知方法报 `unknown method` |
+| `search_rejects_an_include_outside_the_agent_scope` | `search` 的 `in:` 越界 → `outside the configured agent scope` |
+| `read_snippet_refuses_paths_outside_the_scope` | `read_snippet` 越界 → 拒绝 |
+| `read_snippet_refuses_files_that_are_not_indexed` | 未索引文件 → `not part of the index` |
+| `contains_path_reports_unindexed_files_as_false` | 未索引文件 → `false`（不报错） |
+| `shutdown_is_surfaced_instead_of_exiting_the_test_process` | `shutdown` 上抛 `Dispatched::Shutdown` |
+
+### 结果与部署验证
+
+| 项 | 证据 |
+| --- | --- |
+| 编译 | `cargo test --release --bin kensaku-daemon`，23m22s（改了 cli crate，连带重编 src-tauri 依赖） |
+| 测试 | **11 passed / 0 failed / 0 ignored，0.11s**（`kensaku-notes\logs2\test-lc32-daemon.log`） |
+| 重编守护进程 | `kensaku-daemon.exe` 28,906,496 B（旧 28,931,072 B），SHA-256 `5498F9C9E11901544E2FBDEDD321FD2245CE8D89EC9B81830F9EE8F5C4AFACA3`，编译 9m43s |
+| 覆盖安装 | 停旧进程 → 覆盖 `E:\app\Kensaku\kensaku-daemon.exe` → `wscript start-kensaku-daemon.vbs` 重启，新 pid 14792，`state --json` 报 `health=ok` |
+| 实机查询 | `kensaku-cli search 资本论 --limit 3` 337 ms，返回 3 条命中（含 `D:\library\money\_一手\…\资本论.md`） |
+| 启动扫描 | 日志 `scan: walk finished with 24929 entries in 22.9s` → `crawl finished — 24929 files (0 with full text) in 23.4s`，`is_indexing=false`、`phase=idle` |
+
+### 回滚
+
+- 代码：`git revert <LC-32 代码提交>`——`dispatch()` 是纯抽取，revert 后 `handle_client` 恢复内联逻辑，行为等价。
+- 二进制：回滚必须**三件一起换**（GUI / cli / daemon）。只用旧 daemon 配新 cli 不会崩（协议未变），但失去了本轮 11 条用例所保护的行为回归。
+- 数据层无需回滚：本轮不碰索引格式、token 格式、配置项。
+
+### 待办（本轮未做）
+
+- `cli/src/main.rs`（CLI 客户端）仍无单测。
+- 发布包 `kensaku-1.0.20-win-x64.zip` 是 LC-30 时打的，里面的 `kensaku-daemon.exe` 还是 LC-32 之前的版本；下次出包需重打（`packaging\package-kensaku.ps1`），届时 SHA-256 会变。
+
+---
+
 ## 不做的事（明确记录，避免以后重复讨论）
 
 | 方案 | 为什么不做 |
