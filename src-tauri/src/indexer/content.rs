@@ -1795,16 +1795,21 @@ fn read_at(file: &mut fs::File, offset: u64, buf: &mut [u8]) -> Option<usize> {
     Some(got)
 }
 
-/// Snippet for a plain text file whose match sits at raw byte `pos`: only the
+/// Snippet for a text file whose match sits at raw byte `pos`: only the
 /// bytes around the match (plus [`SNIPPET_WINDOW_MARGIN`] on each side) are
 /// read, decoded on UTF-8 boundaries. The location's line and column are
 /// counted over the whole file, independent of the window.
+///
+/// With `markdown` the window goes through the same Markdown cleanup the
+/// index uses (`markdown::strip`) before the snippet is cut from it, so link
+/// destinations and fence markers stay out of the snippet there too.
 fn snippet_hit_at_offset(
     file: &mut fs::File,
     len: u64,
     pos: u64,
     term_len: usize,
     query: &str,
+    markdown: bool,
 ) -> Option<SnippetHit> {
     let win_start = pos.saturating_sub(SNIPPET_WINDOW_MARGIN);
     let win_end = pos
@@ -1815,17 +1820,44 @@ fn snippet_hit_at_offset(
     let got = read_at(file, win_start, &mut raw)?;
     raw.truncate(got);
     let chunk = decode_chunk_lossy(&raw);
-    let (pos_in_window, term) = first_match_offset(&chunk.text, query)?;
-    let raw_in_window = chunk.raw_offset(pos_in_window)? as u64;
+    let window = if markdown {
+        std::borrow::Cow::Owned(crate::indexer::extract::markdown::strip(&chunk.text))
+    } else {
+        std::borrow::Cow::Borrowed(chunk.text.as_str())
+    };
+    let (pos_in_window, term) = first_match_offset(&window, query)?;
 
     let clipped = (win_start > 0, win_end < len || chunk.consumed < raw.len());
-    let mut hit = hit_from_text_at(&chunk.text, pos_in_window, &term, clipped);
-    let (line, column) = file_line_column(file, win_start + raw_in_window)?;
+    let mut hit = hit_from_text_at(&window, pos_in_window, &term, clipped);
+    // The stripped window no longer lines up with the file, so Markdown uses
+    // the raw offset the scan found; plain text re-derives it from the window.
+    let raw_pos = if markdown {
+        pos
+    } else {
+        win_start + chunk.raw_offset(pos_in_window)? as u64
+    };
+    let (line, column) = file_line_column(file, raw_pos)?;
     hit.location.line = line;
     hit.location.column = column;
     hit.location.page = None;
     hit.location.marker = None;
     Some(hit)
+}
+
+/// Snippet for a plain text or Markdown file whose first match lies past the
+/// 64 KiB head window: stream the file in chunks to find the match's byte
+/// offset, then read only the bytes around it. Files beyond the scan span
+/// are left without a snippet.
+fn snippet_hit_past_head(
+    file: &mut fs::File,
+    len: u64,
+    query: &str,
+    markdown: bool,
+) -> Option<SnippetHit> {
+    let from = SNIPPET_READ_LIMIT.saturating_sub(SNIPPET_SCAN_BACKOFF);
+    let scan_end = len.min(from.saturating_add(SNIPPET_SCAN_LIMIT));
+    let (pos, term) = find_match_after(file, scan_end, from, query)?;
+    snippet_hit_at_offset(file, len, pos, term.len(), query, markdown)
 }
 
 /// Row-level hit for delimited (CSV/TSV) files.
@@ -1966,7 +1998,18 @@ pub fn is_delimited_extension(ext_opt: Option<&str>) -> bool {
 pub fn snippet_hit(path: &Path, query: &str) -> Option<SnippetHit> {
     if crate::indexer::extract::markdown::is_markdown(path) {
         let text = crate::indexer::extract::text::extract_text(path, SNIPPET_READ_LIMIT as usize)?;
-        return hit_from_text(&text, query);
+        if let Some(hit) = hit_from_text(&text, query) {
+            return Some(hit);
+        }
+        // Match past the head window (a Markdown file larger than 64 KiB):
+        // the same byte-offset window plain text uses, with the Markdown
+        // cleanup applied to the window before the snippet is cut from it.
+        let mut file = fs::File::open(path).ok()?;
+        let len = file.metadata().ok()?.len();
+        if len <= SNIPPET_READ_LIMIT {
+            return None;
+        }
+        return snippet_hit_past_head(&mut file, len, query, true);
     }
     if is_delimited_extension(path.extension().and_then(|ext| ext.to_str())) {
         let file = fs::File::open(path).ok()?;
@@ -1999,10 +2042,7 @@ pub fn snippet_hit(path: &Path, query: &str) -> Option<SnippetHit> {
         // than 64 KiB, or the term only appears later in the file): stream
         // the file to find its byte offset, then read only the bytes around
         // the match. Files beyond the scan span are left without a snippet.
-        let from = SNIPPET_READ_LIMIT.saturating_sub(SNIPPET_SCAN_BACKOFF);
-        let scan_end = len.min(from.saturating_add(SNIPPET_SCAN_LIMIT));
-        let (pos, term) = find_match_after(&mut file, scan_end, from, query)?;
-        return snippet_hit_at_offset(&mut file, len, pos, term.len(), query);
+        return snippet_hit_past_head(&mut file, len, query, false);
     }
 
     let document = crate::indexer::extract::cached_document(path)?;
@@ -3436,6 +3476,115 @@ mod tests {
     fn snippet_hit_returns_none_when_the_term_is_absent_past_the_head() {
         let text = format!("{}", "z".repeat(200 * 1024));
         let path = write_temp_txt("absent-past-64k", text.as_bytes());
+        assert!(snippet_hit(&path, "needle").is_none());
+        let _ = fs::remove_file(&path);
+    }
+
+    /// Write `bytes` to a uniquely named `.md` file under the temp dir.
+    fn write_temp_md(tag: &str, bytes: &[u8]) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "kensaku-{tag}-{}-{nanos}.md",
+            std::process::id()
+        ));
+        fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    #[test]
+    fn snippet_hit_finds_markdown_match_past_the_64kib_head() {
+        // Markdown larger than the 64 KiB head window: the match only appears
+        // past it. The byte-offset window finds it, and the Markdown cleanup
+        // still strips the link destination that sits on the same line.
+        let filler = "这是一段用于填充的中文正文，用来把命中推到 64 KiB 之后。\n";
+        let mut text = String::new();
+        while text.len() < 70 * 1024 {
+            text.push_str(filler);
+        }
+        let lines_before = text.matches('\n').count();
+        text.push_str("## 结论\n");
+        let needle_line = "正文 [参考链接](https://example.com/should-not-leak) 里出现 needle 一词。";
+        text.push_str(needle_line);
+        text.push('\n');
+        // Keep the file going well past the match so the window is clipped on
+        // both sides (the trailing "..." is cut from the stripped window).
+        for _ in 0..40 {
+            text.push_str(filler);
+        }
+        text.push_str("尾行\n");
+        assert!(text.len() > SNIPPET_READ_LIMIT as usize);
+        let path = write_temp_md("past-64k", text.as_bytes());
+
+        let hit = snippet_hit(&path, "needle").expect("Markdown hit past the 64 KiB head");
+        assert!(hit.truncated, "window is inside a longer file");
+        assert!(hit.snippet.starts_with("..."));
+        assert!(hit.snippet.ends_with("..."));
+        assert!(hit.snippet.contains("needle"), "snippet: {}", hit.snippet);
+        assert!(
+            hit.snippet.contains("参考链接"),
+            "link text stays: {}",
+            hit.snippet
+        );
+        assert!(
+            !hit.snippet.contains("https://example.com"),
+            "link destination is stripped: {}",
+            hit.snippet
+        );
+        assert_eq!(marked(&hit), "needle");
+        assert_eq!(hit.location.line, lines_before + 2);
+        let column = needle_line
+            .find("needle")
+            .map(|byte| needle_line[..byte].chars().count() + 1)
+            .expect("needle on the line");
+        assert_eq!(hit.location.column, column);
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn snippet_hit_handles_markdown_crlf_and_chinese_past_64kib() {
+        // CRLF Markdown full of Chinese: the match sits on a later line, past
+        // 64 KiB. The stripped window flattens CRLF, the location is counted
+        // on the raw file (line and character column) and no U+FFFD leaks in.
+        let filler = "第一行填充中文内容\r\n";
+        let mut text = String::new();
+        while text.len() < 70 * 1024 {
+            text.push_str(filler);
+        }
+        let lines_before = text.matches('\n').count();
+        text.push_str("第二行中文 needle 内容\r\n");
+        text.push_str("结尾\r\n");
+        assert!(text.len() > SNIPPET_READ_LIMIT as usize);
+        let path = write_temp_md("crlf-past-64k", text.as_bytes());
+
+        let hit = snippet_hit(&path, "needle").expect("Markdown hit on a later CRLF line");
+        assert!(hit.truncated);
+        assert!(!hit.snippet.contains('\n') && !hit.snippet.contains('\r'));
+        assert!(
+            hit.snippet.contains("第二行中文 needle 内容"),
+            "snippet: {}",
+            hit.snippet
+        );
+        assert!(!hit.snippet.contains('\u{FFFD}'), "no replacement chars");
+        assert_eq!(marked(&hit), "needle");
+        assert_eq!(hit.location.line, lines_before + 1);
+        assert_eq!(hit.location.column, 7);
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn snippet_hit_returns_none_for_a_markdown_term_absent_past_the_head() {
+        let filler = "填充正文。\n";
+        let mut text = String::new();
+        while text.len() < 70 * 1024 {
+            text.push_str(filler);
+        }
+        text.push_str("没有任何命中词。\n");
+        let path = write_temp_md("absent-past-64k", text.as_bytes());
         assert!(snippet_hit(&path, "needle").is_none());
         let _ = fs::remove_file(&path);
     }

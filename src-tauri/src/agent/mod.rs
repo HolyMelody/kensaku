@@ -24,6 +24,49 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const NO_INDEX_MESSAGE: &str =
     "No Kensaku index found. Launch Kensaku once to build the index.";
 
+/// Phase timer for cold-start attribution on the CLI path.
+///
+/// Dormant unless `KENSAKU_CLI_TIMING` is set (any value): then every
+/// [`Self::mark`] prints `[timing] <label> <milliseconds>` to stderr, leaving
+/// stdout untouched for machine-readable output.
+pub(crate) struct PhaseTimer {
+    started: Option<std::time::Instant>,
+    last: std::time::Instant,
+}
+
+impl PhaseTimer {
+    pub(crate) fn start() -> Self {
+        let now = std::time::Instant::now();
+        let started = std::env::var_os("KENSAKU_CLI_TIMING").is_some().then_some(now);
+        Self { started, last: now }
+    }
+
+    /// Prints the time since the previous mark (or since the start).
+    pub(crate) fn mark(&mut self, label: &str) {
+        if self.started.is_none() {
+            return;
+        }
+        let now = std::time::Instant::now();
+        eprintln!(
+            "[timing] {:<28} {:>9.1} ms",
+            label,
+            (now - self.last).as_secs_f64() * 1000.0
+        );
+        self.last = now;
+    }
+
+    /// Prints the time since [`Self::start`] without resetting the mark.
+    pub(crate) fn total(&self, label: &str) {
+        if let Some(start) = self.started {
+            eprintln!(
+                "[timing] {:<28} {:>9.1} ms",
+                label,
+                start.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+    }
+}
+
 /// A process-lifetime snapshot of the Kensaku data directory.
 ///
 /// Opening is the expensive part (SQLite load + Tantivy reader + embedding
@@ -52,6 +95,7 @@ impl HeadlessIndex {
     /// Opens an explicit data directory. Used by tests and reusable by callers
     /// that keep the index somewhere other than the default config dir.
     pub fn open_at(dir: &Path) -> Result<Self, String> {
+        let mut timer = PhaseTimer::start();
         let config_path = dir.join("config.json");
         let db_path = dir.join("metadata.db");
 
@@ -66,6 +110,7 @@ impl HeadlessIndex {
         } else {
             KensakuConfig::default()
         };
+        timer.mark("open: read config");
 
         // The headless surface must honor the same OCR setting as the GUI.
         crate::indexer::extract::set_ocr_enabled(config.ocr_enabled);
@@ -85,12 +130,16 @@ impl HeadlessIndex {
         crate::indexer::extract::set_external_extractors(config.extractors.clone());
         crate::indexer::extract::set_path_modes(&config.watched_dirs, &config.name_only_dirs);
 
+        timer.mark("open: apply config");
         // Read-write is fine: WAL lets the GUI writer and this connection
         // coexist. Nothing on the headless path writes.
         let db = MetadataDb::open_in_dir(dir)?;
+        timer.mark("open: metadata.db (sqlite)");
         let metadata = MetadataStore::with_db(db);
+        timer.mark("open: metadata.db (load)");
 
         let model = ModelRegistry::global();
+        timer.mark("open: model registry");
         let mut units = UnitStore::new(model.dim);
         let mut visual = crate::embed::visual::VisualStore::default();
         if let Some(db) = metadata.db() {
@@ -104,6 +153,7 @@ impl HeadlessIndex {
             }
             let _ = db.load_visual_units_into(&mut visual);
         }
+        timer.mark("open: semantic units");
 
         let index_dir = dir.join("index");
         let content = if index_dir.join("meta.json").exists() {
@@ -111,6 +161,7 @@ impl HeadlessIndex {
         } else {
             None
         };
+        timer.mark("open: tantivy index");
 
         Ok(Self {
             config,

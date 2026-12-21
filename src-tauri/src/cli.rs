@@ -95,6 +95,8 @@ impl SearchOptions {
 }
 
 fn run_search(args: &[String]) -> i32 {
+    use crate::agent::PhaseTimer;
+    let mut timer = PhaseTimer::start();
     if args.iter().any(|arg| arg == "-h" || arg == "--help") {
         println!("{}", USAGE);
         return EXIT_OK;
@@ -117,22 +119,61 @@ fn run_search(args: &[String]) -> i32 {
         return EXIT_USAGE;
     }
 
+    timer.mark("parse args");
+    let query = options.composed_query();
+
+    // A running daemon owns the hot index: forward the query and skip the
+    // local open (config + SQLite load + Tantivy), which is most of a cold run.
+    // With no daemon token the probe returns at once and the local read-only
+    // path below is unchanged.
+    if let Ok(value) = crate::daemon::request(
+        "search",
+        serde_json::json!({
+            "query": query,
+            "limit": options.limit,
+            "offset": 0,
+            "snippets": true,
+        }),
+    ) && let Ok(response) = serde_json::from_value::<crate::search::SearchResponse>(value)
+    {
+        timer.mark("daemon search");
+        return emit_search_response(&response, options.json, &mut timer);
+    }
+    timer.mark("daemon probe");
+
     let index = match open_index() {
         Ok(index) => index,
         Err(code) => return code,
     };
+    timer.mark("open index (total)");
 
-    let response = match index.search(&options.composed_query(), options.limit) {
+    let response = match index.search(&query, options.limit) {
         Ok(response) => response,
         Err(e) => {
             eprintln!("kensaku-cli: search failed: {}", e);
             return EXIT_FAILURE;
         }
     };
+    timer.mark("query + snippets");
 
-    if options.json {
-        match render_json(&response) {
-            Ok(json) => println!("{}", json),
+    emit_search_response(&response, options.json, &mut timer)
+}
+
+/// Prints a search response (JSON or tab-separated lines) and returns the exit
+/// code. Shared by the daemon-forwarded and the local read-only paths.
+fn emit_search_response(
+    response: &crate::search::SearchResponse,
+    json: bool,
+    timer: &mut crate::agent::PhaseTimer,
+) -> i32 {
+    if json {
+        match render_json(response) {
+            Ok(encoded) => {
+                timer.mark("render json");
+                println!("{}", encoded);
+                timer.mark("write stdout");
+                timer.total("total");
+            }
             Err(e) => {
                 eprintln!("kensaku-cli: could not encode results: {}", e);
                 return EXIT_FAILURE;
@@ -331,6 +372,8 @@ fn run_index(args: &[String]) -> i32 {
 }
 
 fn run_state(args: &[String]) -> i32 {
+    use crate::agent::PhaseTimer;
+    let mut timer = PhaseTimer::start();
     if args.iter().any(|arg| arg == "-h" || arg == "--help") {
         println!("{}", USAGE);
         return EXIT_OK;
@@ -349,10 +392,21 @@ fn run_state(args: &[String]) -> i32 {
         }
     }
 
+    timer.mark("parse args");
+
+    // Same daemon-first shortcut as `search`: a live daemon has the state hot.
+    if let Ok(state) = crate::daemon::request("index_state", serde_json::json!({})) {
+        timer.mark("daemon state");
+        timer.total("total");
+        return emit_state(&state, json);
+    }
+    timer.mark("daemon probe");
+
     let index = match open_index() {
         Ok(index) => index,
         Err(code) => return code,
     };
+    timer.mark("open index (total)");
 
     let state = match index.state() {
         Ok(state) => state,
@@ -361,9 +415,16 @@ fn run_state(args: &[String]) -> i32 {
             return EXIT_FAILURE;
         }
     };
+    timer.mark("state snapshot");
+    timer.total("total");
 
+    emit_state(&state, json)
+}
+
+/// Prints an index state snapshot (JSON or key/value lines).
+fn emit_state(state: &serde_json::Value, json: bool) -> i32 {
     if json {
-        match render_json(&state) {
+        match render_json(state) {
             Ok(encoded) => println!("{}", encoded),
             Err(e) => {
                 eprintln!("kensaku-cli: could not encode state: {}", e);

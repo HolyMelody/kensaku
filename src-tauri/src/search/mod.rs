@@ -901,6 +901,7 @@ impl SearchDispatcher {
         start_after: Option<&str>,
     ) -> SearchResponse {
         let start_time = SystemTime::now();
+        let mut timing = crate::agent::PhaseTimer::start();
         let trimmed = raw_query.trim();
         if trimmed.is_empty() {
             return SearchResponse {
@@ -934,7 +935,16 @@ impl SearchDispatcher {
             .map(|d| d.as_secs())
             .unwrap_or(0);
 
-        let trie = metadata.get_directory_trie();
+        // Building the directory trie materializes the whole corpus into it
+        // (~200 ms on 25k files). Plain queries — no `in:` clause and no
+        // leading directory token — never read it, so only build it when
+        // `query_needs_trie` says the query can use it.
+        let needs_trie = query_needs_trie(effective_query);
+        let trie = if needs_trie {
+            Some(metadata.get_directory_trie())
+        } else {
+            None
+        };
         // Materializing a FileEntry reconstructs the path from the node arena,
         // joins a PathBuf and copies the name: several allocations per file,
         // for every query. On a 25k-file corpus that is ~100k allocations per
@@ -944,7 +954,6 @@ impl SearchDispatcher {
         // Cached inside the store, per generation: see `entries_snapshot`.
         let generation = metadata.generation();
         let entries = metadata.entries_snapshot();
-        let needs_trie = query_needs_trie(effective_query);
         let path_index: HashMap<PathBuf, usize> = if needs_trie {
             entries
                 .iter()
@@ -985,7 +994,7 @@ impl SearchDispatcher {
             effective_query,
             &entries,
             &path_index,
-            needs_trie.then_some(&trie),
+            trie.as_deref(),
             generation,
         );
         let route = crate::query::router::route_query(&parsed);
@@ -998,7 +1007,10 @@ impl SearchDispatcher {
         let pushdown_filters = content_pushdown(&parsed.filters);
 
         // 2. Resolve scopes and filter candidates
-        let candidate_indices: Vec<usize> = if !parsed.scopes.is_empty() {
+        // Scopes are only produced from the trie, so without one this block is
+        // skipped (see `parse_query`).
+        let scoped_trie = trie.as_deref().filter(|_| !parsed.scopes.is_empty());
+        let candidate_indices: Vec<usize> = if let Some(trie) = scoped_trie {
             let mut included = HashSet::new();
             let mut has_include_scope = false;
 
@@ -1222,6 +1234,8 @@ impl SearchDispatcher {
             };
         }
 
+        timing.mark("q: parse + entries");
+
         // 3. Tier 1: Name search — pinyin side table first, then fuzzy filename.
         //
         // The pinyin table runs before fuzzy so its hits take the top ranks of
@@ -1283,6 +1297,7 @@ impl SearchDispatcher {
                 }
             }
         }
+        timing.mark("q: name tier");
 
         // 4. Tier 2: Tantivy BM25 content search (< 50ms)
         // A single include scope is pushed into the Tantivy query as a path
@@ -1310,6 +1325,7 @@ impl SearchDispatcher {
                 bm25_ranks.insert(cm.path, rank + 1);
             }
         }
+        timing.mark("q: bm25");
 
         // 5. Tier 3: Static semantic vector scan (< 5ms)
         // Weak vectors are kept in the map (with their raw cosine) so hits that
@@ -1729,6 +1745,7 @@ impl SearchDispatcher {
 
         let total = results.len();
         let facets = compute_facets(&results, now_sec);
+        timing.mark("q: semantic + fuse + sort");
 
         if offset > 0 {
             let skip = offset.min(results.len());
@@ -1794,6 +1811,8 @@ impl SearchDispatcher {
                 }
             }
         }
+
+        timing.mark("q: snippets");
 
         if results.is_empty() && !parsed.active_filters_dto.is_empty() {
             parsed

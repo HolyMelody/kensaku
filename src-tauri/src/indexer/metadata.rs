@@ -165,7 +165,10 @@ impl MetadataStore {
                 node.parent = parent;
             }
         }
-        // Third pass: every node now has its final name and parent.
+        // Third pass: every node now has its final name and parent. Sizing the
+        // table for the whole corpus up front avoids ~12 grow-and-rehash
+        // rounds, each of which rebuilds every stored path from the arena.
+        self.path_index = PathIndex::with_capacity(entries.len().saturating_mul(2).max(16));
         for (entry, &idx) in entries.iter().zip(idxs.iter()) {
             self.path_index.insert(&self.arena, &entry.path, idx);
         }
@@ -189,6 +192,26 @@ impl MetadataStore {
         self.generation.fetch_add(1, Ordering::SeqCst);
         self.dir_generation.fetch_add(1, Ordering::SeqCst);
         *self.cached_trie.write() = None;
+
+        // The rows just read already carry everything `materialize` would
+        // rebuild from the arena (id, path, size, mtime, dev/ino, bloom,
+        // pending); only the name comes from the path's last component there.
+        // Seeding the snapshot here skips one full arena walk with several
+        // allocations per file (~300 ms on a 25k-file corpus) on the first
+        // query of a fresh process, which is every `kensaku-cli search`.
+        let snapshot: Vec<FileEntry> = entries
+            .into_iter()
+            .map(|mut entry| {
+                entry.name = entry
+                    .path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| entry.path.to_string_lossy().into_owned());
+                entry
+            })
+            .collect();
+        let generation = self.generation.load(Ordering::SeqCst);
+        *self.cached_entries.write() = Some((generation, Arc::new(snapshot)));
 
         count
     }
@@ -1133,6 +1156,48 @@ mod tests {
             "clear must drop the cached Arc, not keep the old corpus alive"
         );
         assert!(store.entries_snapshot().is_empty());
+    }
+
+    #[test]
+    fn seeded_snapshot_matches_the_materialized_arena() {
+        // A store loaded from SQLite seeds its entry snapshot from the rows it
+        // just read; that snapshot must be indistinguishable from rebuilding
+        // the entries from the arena, nested folders included.
+        let mut temp = TempStore::new("seeded-snapshot");
+        let dir = temp.dir.join("docs");
+        let file = dir.join("笔记.txt");
+        let image = dir.join("pic.png");
+        {
+            let store = temp.store();
+            store.add(entry(&dir, true));
+            store.add(entry(&file, false));
+            store.add(entry(&image, false));
+        }
+        let db = MetadataDb::open_in_dir(&temp.dir).expect("reopen temp db");
+        let reopened = MetadataStore::with_db(db);
+        assert!(
+            reopened.cached_entries.read().is_some(),
+            "load_from_db seeds the entry snapshot"
+        );
+        let snapshot = reopened.entries_snapshot();
+        assert_eq!(snapshot.len(), reopened.arena.len());
+        for (i, cached) in snapshot.iter().enumerate() {
+            let rebuilt = reopened.materialize(i as u32);
+            assert_eq!(cached.path, rebuilt.path, "path at {i}");
+            assert_eq!(cached.name, rebuilt.name, "name at {i}");
+            assert_eq!(cached.extension, rebuilt.extension, "extension at {i}");
+            assert_eq!(cached.size, rebuilt.size, "size at {i}");
+            assert_eq!(cached.modified, rebuilt.modified, "modified at {i}");
+            assert_eq!(cached.is_dir, rebuilt.is_dir, "is_dir at {i}");
+            assert_eq!(cached.dev, rebuilt.dev, "dev at {i}");
+            assert_eq!(cached.ino, rebuilt.ino, "ino at {i}");
+            assert_eq!(cached.char_bloom, rebuilt.char_bloom, "bloom at {i}");
+            assert_eq!(
+                cached.content_pending, rebuilt.content_pending,
+                "pending at {i}"
+            );
+            assert_eq!(cached.id, rebuilt.id, "id at {i}");
+        }
     }
 
     #[test]

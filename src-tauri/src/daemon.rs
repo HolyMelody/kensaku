@@ -102,9 +102,12 @@ pub fn request(method: &str, mut params: Value) -> Result<Value, String> {
         }
     }
     let stream = stream.ok_or(last_error)?;
-    stream
-        .set_recv_timeout(Some(Duration::from_secs(30)))
-        .map_err(|e| e.to_string())?;
+    // Named pipes on Windows do not support I/O timeouts: `interprocess`
+    // returns `Unsupported` for them there. Treating that as fatal used to
+    // abort every request on Windows before a single byte was written, so
+    // the daemon was silently never used (every client fell back to a local
+    // open). The wait bound is advisory; on Unix it still applies.
+    let _ = stream.set_recv_timeout(Some(Duration::from_secs(30)));
     let mut reader = BufReader::new(&stream);
     let mut writer = &stream;
 
